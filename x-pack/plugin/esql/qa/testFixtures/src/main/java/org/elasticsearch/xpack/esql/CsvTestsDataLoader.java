@@ -137,6 +137,7 @@ public class CsvTestsDataLoader {
     private static final TestDataset AGES = new TestDataset("ages");
     private static final TestDataset HEIGHTS = new TestDataset("heights");
     private static final TestDataset DECADES = new TestDataset("decades");
+    private static final TestDataset DATE_RANGES = DECADES.withIndex("date_ranges");
     private static final TestDataset AIRPORTS = new TestDataset("airports");
     private static final TestDataset AIRPORTS_MP = AIRPORTS.withIndex("airports_mp").withData("airports_mp.csv");
     private static final TestDataset AIRPORTS_NO_DOC_VALUES = new TestDataset("airports_no_doc_values").withData("airports.csv");
@@ -229,6 +230,7 @@ public class CsvTestsDataLoader {
         Map.entry(AGES.indexName, AGES),
         Map.entry(HEIGHTS.indexName, HEIGHTS),
         Map.entry(DECADES.indexName, DECADES),
+        Map.entry(DATE_RANGES.indexName, DATE_RANGES),
         Map.entry(AIRPORTS.indexName, AIRPORTS),
         Map.entry(AIRPORTS_MP.indexName, AIRPORTS_MP),
         Map.entry(AIRPORTS_NO_DOC_VALUES.indexName, AIRPORTS_NO_DOC_VALUES),
