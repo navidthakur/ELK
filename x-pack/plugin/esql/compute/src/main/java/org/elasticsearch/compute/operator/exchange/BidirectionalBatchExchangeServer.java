@@ -78,19 +78,8 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
 
     /**
      * Create a new BidirectionalBatchExchangeServer with explicit exchange IDs.
-     * This is stage 1: creates the server and source handler.
-     * Call {@link #startWithOperators(DriverContext, ThreadContext, List, String, Releasable, ActionListener)} to complete setup.
-     *
-     * @param sessionId session ID for the driver (used for logging)
-     * @param clientToServerId explicit client-to-server exchange ID (per-server unique)
-     * @param serverToClientId explicit server-to-client exchange ID (shared across servers)
-     * @param exchangeService the exchange service
-     * @param executor executor for async operations
-     * @param maxBufferSize maximum buffer size for exchanges
-     * @param transportService transport service for transport-based remote sink
-     * @param task task for transport-based remote sink
-     * @param clientNode client node for transport connection
-     * @throws Exception if initialization fails
+     * Call {@link #startWithOperators(DriverContext, ThreadContext, List, String, Releasable, ActionListener)}
+     * to complete setup and start processing after planning is complete
      */
     public BidirectionalBatchExchangeServer(
         String sessionId,
@@ -131,16 +120,8 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
     }
 
     /**
-     * Stage 2: Start batch processing with the intermediate operators.
+     * Start batch processing with the intermediate operators.
      * This must be called after planning is complete.
-     *
-     * @param driverContext driver context
-     * @param threadContext thread context for starting the driver
-     * @param intermediateOperators intermediate operators to execute
-     * @param clusterName cluster name
-     * @param releasable releasable resources
-     * @param readyListener listener called when the server is ready to receive pages (remote sink connected)
-     * @throws Exception if starting fails
      */
     public void startWithOperators(
         DriverContext driverContext,
@@ -149,7 +130,7 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
         String clusterName,
         Releasable releasable,
         ActionListener<Void> readyListener
-    ) throws Exception {
+    ) {
         startBatchProcessing(driverContext, threadContext, intermediateOperators, clusterName, TimeValue.timeValueSeconds(1), releasable);
         remoteSinkReady.addListener(readyListener);
     }
@@ -329,7 +310,6 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
     /**
      * Handle driver failure after close() has already been called.
      * This propagates the failure to the exchange sink handler and sends the failure response.
-     * Note: driverFuture.onFailure() and close() have already been called before this method.
      */
     private void handleDriverFailureAfterClose(Exception failure) {
         logger.error("[LookupJoinServer] Server driver failed, propagating failure to exchange sink handler", failure);
@@ -378,47 +358,10 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
     }
 
     /**
-     * Get the driver future that completes when batch processing finishes.
-     * @return PlainActionFuture that completes when the driver finishes
-     */
-    public PlainActionFuture<Void> getDriverFuture() {
-        return driverFuture;
-    }
-
-    /**
-     * Start batch processing with the given operators.
-     * Creates a BatchDriver that processes batches and sends results back to the client.
-     * Also connects to the client's sink handler for client-to-server exchange.
-     * The driver will be started when the client is ready (BatchExchangeStatusRequest received).
-     * Called automatically from the constructor.
-     *
-     * @param driverContext driver context
-     * @param threadContext thread context for starting the driver
-     * @param intermediateOperators intermediate operators to execute
-     * @param clusterName cluster name
-     */
-    private void startBatchProcessing(
-        DriverContext driverContext,
-        ThreadContext threadContext,
-        List<Operator> intermediateOperators,
-        String clusterName
-    ) {
-        startBatchProcessing(driverContext, threadContext, intermediateOperators, clusterName, TimeValue.timeValueSeconds(1), () -> {});
-    }
-
-    /**
      * Start batch processing with the given operators and full configuration.
      * Creates a BatchDriver that processes batches and sends results back to the client.
      * Also connects to the client's sink handler for client-to-server exchange.
      * The driver will be started when the client is ready (BatchExchangeStatusRequest received).
-     * Called automatically from the constructor.
-     *
-     * @param driverContext driver context
-     * @param threadContext thread context for starting the driver
-     * @param intermediateOperators intermediate operators to execute
-     * @param clusterName cluster name
-     * @param statusInterval status reporting interval
-     * @param releasable releasable resource
      */
     private void startBatchProcessing(
         DriverContext driverContext,
@@ -446,7 +389,7 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
             "[LookupJoinServer] Connecting to client sink handler via transport for client-to-server exchange, exchangeId={}",
             clientToServerId
         );
-        connectRemoteSink(clientNode, clientToServerId, clientToServerSourceHandler, ActionListener.wrap(nullValue -> {
+        connectRemoteSink(clientNode, clientToServerId, clientToServerSourceHandler, true, ActionListener.wrap(nullValue -> {
             logger.debug("[LookupJoinServer] Client-to-server exchange sink connection completed successfully");
         }, failure -> { logger.error("[LookupJoinServer] Client-to-server exchange sink connection failed", failure); }),
             "client sink handler"
@@ -545,28 +488,6 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
         );
     }
 
-    /**
-     * Get the BatchDriver instance.
-     * Can be used to start the driver or check its status.
-     */
-    public BatchDriver getBatchDriver() {
-        return batchDriver;
-    }
-
-    /**
-     * Force close the server, completing the driver future if needed.
-     * This is used during ExchangeService shutdown to cleanup servers that haven't started.
-     */
-    public void forceClose() {
-        // Complete the driverFuture if it exists and hasn't completed yet
-        // This allows close() to proceed without throwing IllegalStateException
-        if (driverFuture != null && driverFuture.isDone() == false) {
-            logger.debug("[LookupJoinServer] Force closing - completing driver future");
-            driverFuture.onFailure(new IllegalStateException("Server force closed during ExchangeService shutdown"));
-        }
-        close();
-    }
-
     @Override
     public void close() {
         // Prevent recursive close if server is part of a releasable that includes itself
@@ -595,7 +516,6 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
         }
 
         // Close all releasable resources (shardContext with DirectoryReader, localBreaker, etc.)
-        // This is the single point of cleanup - driver does not close anything
         // When close() is called from driver completion listener, driver has already finished
         // and closed its operators and the releasable passed to it, but we still need to close
         // the releasable we stored (shardContext and localBreaker)

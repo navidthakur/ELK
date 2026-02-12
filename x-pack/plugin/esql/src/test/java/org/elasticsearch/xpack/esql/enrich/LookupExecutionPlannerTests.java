@@ -141,7 +141,7 @@ public class LookupExecutionPlannerTests extends ESTestCase {
         ) {
             // Capture the plan instead of starting the server
             this.capturedPlan = lookupQueryPlan;
-            // Don't call super - we don't want to actually start the server in tests
+            // Don't call super - we don't want to actually start the driver in tests
             // Signal ready immediately for test purposes
             responseListener.onResponse(new LookupResponse(List.of(), blockFactory, planString));
         }

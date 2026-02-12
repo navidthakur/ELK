@@ -557,7 +557,7 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
             // Determine client node (from task origin or use local node as fallback)
             DiscoveryNode clientNode = determineClientNode(request, task);
 
-            // Stage 1: Create BidirectionalBatchExchangeServer (creates source handler)
+            // Create BidirectionalBatchExchangeServer (creates source handler)
             // Use explicit exchange IDs: clientToServerId is per-server unique,
             // serverToClientId is shared across all servers
             BidirectionalBatchExchangeServer server = new BidirectionalBatchExchangeServer(
@@ -604,7 +604,6 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
 
             List<Operator> intermediateOperators = lookupQueryPlan.operators();
 
-            // Stage 2: Start batch processing with the operators
             // The response will be sent after the remote sink connection is ready
             // This ensures the client doesn't send pages before the server can receive them
             startServerWithOperators(
@@ -657,13 +656,6 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
     /**
      * Starts the exchange server with the generated operators.
      * This method can be overridden in tests to capture the plan without actually starting the server.
-     *
-     * @param server the exchange server
-     * @param lookupQueryPlan the lookup query plan
-     * @param intermediateOperators the operators to execute
-     * @param releasables resources to release when done
-     * @param responseListener listener to call when server is ready (remote sink connected)
-     * @param planString optional plan string for profiling
      */
     protected void startServerWithOperators(
         BidirectionalBatchExchangeServer server,
@@ -672,7 +664,7 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
         Releasable releasables,
         ActionListener<LookupResponse> responseListener,
         @Nullable String planString
-    ) throws Exception {
+    ) {
         server.startWithOperators(
             lookupQueryPlan.driverContext(),
             transportService.getThreadPool().getThreadContext(),

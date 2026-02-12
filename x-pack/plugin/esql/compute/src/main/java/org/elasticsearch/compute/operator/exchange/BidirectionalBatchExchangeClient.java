@@ -9,7 +9,7 @@ package org.elasticsearch.compute.operator.exchange;
 
 import org.apache.logging.log4j.LogManager;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.LatchedActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Settings;
@@ -17,7 +17,6 @@ import org.elasticsearch.compute.data.BatchMetadata;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.transport.Transport;
@@ -27,7 +26,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -69,7 +70,6 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     private final List<Worker> workers = new ArrayList<>();
     private final Map<Long, Worker> batchToWorker = new HashMap<>();
     private final int maxWorkers;
-    private int nextWorkerId = 0;
     private int lastSelectedWorkerIndex = 0;  // For round-robin tie-breaking
 
     // Supplier for getting server nodes for new workers
@@ -214,7 +214,7 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         if (serverNode == null) {
             throw new IllegalStateException("serverNodeSupplier returned null - no available server nodes");
         }
-        int workerId = nextWorkerId++;
+        int workerId = workers.size();
         Worker worker = new Worker(workerId, serverNode, sessionId);
         workers.add(worker);
         // Increment pending connections to prevent finishing client-to-server exchanges
@@ -297,8 +297,15 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
             worker.serverNode.getId(),
             worker.serverToClientId
         );
-        // Each worker connects to its own server's sink, all feeding into the shared serverToClientSourceHandler
-        connectRemoteSink(worker.serverNode, worker.serverToClientId, serverToClientSourceHandler, ActionListener.wrap(nullValue -> {
+        // Each worker connects to its own server's sink, all feeding into the shared serverToClientSourceHandler.
+        // Use failFast=false so that a sink failure does NOT cause ExchangeSourceHandler to throw
+        // TaskCancelledException("remote sinks failed") on the next pollPage()/isFinished() call.
+        // With failFast=true, onSinkFailed() sets the aborted flag and wakes the driver BEFORE the
+        // real error (e.g. CircuitBreakingException) propagates through handleFailure(). This race
+        // causes a generic TaskCancelledException to mask the real error.
+        // With failFast=false, the error propagates through handleFailure() -> failure.set() ->
+        // finishEarly(), which both sets the real error and shuts down the exchange.
+        connectRemoteSink(worker.serverNode, worker.serverToClientId, serverToClientSourceHandler, false, ActionListener.wrap(nullValue -> {
             // Success - no action needed
         }, failure -> { handleFailure("server-to-client exchange for worker " + worker.workerId, failure); }), "server sink handler");
 
@@ -760,14 +767,19 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         }
 
         // Wait for all worker responses - this ensures all workers have finished processing
+        // and server-side resources (e.g. Lucene readers) are properly cleaned up.
+        // We use LatchedActionListener + CountDownLatch instead of PlainActionFuture to avoid
+        // the deadlock assertion that fires when close() runs on a search thread and the response
+        // arrives on another search thread in the same pool. The wait is timed (30s) so no real
+        // deadlock can occur.
         for (Worker worker : workers) {
             // First: wait for setup to complete (success or failure) so requestSent has its final value
             try {
                 if (worker.setupReadyListener.isDone() == false) {
                     logger.debug("[LookupJoinClient] Waiting for setup completion for worker={}", worker.workerId);
-                    PlainActionFuture<Void> setupFuture = new PlainActionFuture<>();
-                    worker.setupReadyListener.addListener(setupFuture);
-                    setupFuture.actionGet(TimeValue.timeValueSeconds(30));
+                    CountDownLatch setupLatch = new CountDownLatch(1);
+                    worker.setupReadyListener.addListener(new LatchedActionListener<>(ActionListener.noop(), setupLatch));
+                    setupLatch.await(closeWaitTimeoutSeconds(), TimeUnit.SECONDS);
                 }
             } catch (Exception e) {
                 logger.warn("[LookupJoinClient] Timeout or exception waiting for setup completion for worker=" + worker.workerId, e);
@@ -782,9 +794,9 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
                         worker.serverResponseListener.isDone()
                     );
                     if (worker.serverResponseListener.isDone() == false) {
-                        PlainActionFuture<Void> waitFuture = new PlainActionFuture<>();
-                        worker.serverResponseListener.addListener(waitFuture);
-                        waitFuture.actionGet(TimeValue.timeValueSeconds(30));
+                        CountDownLatch responseLatch = new CountDownLatch(1);
+                        worker.serverResponseListener.addListener(new LatchedActionListener<>(ActionListener.noop(), responseLatch));
+                        responseLatch.await(closeWaitTimeoutSeconds(), TimeUnit.SECONDS);
                     }
                     logger.debug("[LookupJoinClient] Server response received from worker={}", worker.workerId);
                 } catch (Exception e) {

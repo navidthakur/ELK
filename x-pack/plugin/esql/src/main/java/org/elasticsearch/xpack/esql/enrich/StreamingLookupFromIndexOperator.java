@@ -11,7 +11,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.LatchedActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.ShardRouting;
@@ -27,7 +27,6 @@ import org.elasticsearch.compute.operator.exchange.BidirectionalBatchExchangeCli
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.operator.lookup.RightChunkedLeftJoin;
 import org.elasticsearch.core.Releasables;
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -44,6 +43,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -376,7 +377,7 @@ public class StreamingLookupFromIndexOperator implements Operator {
             // Try to poll a result page from the client
             Page resultPage = client.pollPage();
             if (resultPage == null) {
-                // If the page cache is done but we haven't received markers for all batches,
+                // If the client's exchange is done, but we haven't received markers for all batches,
                 // we must wait for the server response to know if it succeeded or failed.
                 // We can't compute trailing nulls until we know the server completed successfully,
                 // otherwise we might produce wrong results (NULLs for rows that actually had matches).
@@ -389,7 +390,7 @@ public class StreamingLookupFromIndexOperator implements Operator {
                             }
                             // Page cache is done but marker is missing and no failure reported yet.
                             // Set flag and proceed to close(), which will wait for the server response.
-                            // If no error arrives after waiting, close() will throw.
+                            // If no more specific server error arrives after waiting, close() will throw error.
                             logger.warn("getOutput: pageCacheDone but no marker for batchId={}, proceeding to close", batch.batchId);
                             hadMissingMarkersWithoutFailure = true;
                             return null;
@@ -635,9 +636,9 @@ public class StreamingLookupFromIndexOperator implements Operator {
             // and closing it signals the server that we are closing too
             if (clientReadyListener.isDone() == false) {
                 try {
-                    PlainActionFuture<Void> waitFuture = new PlainActionFuture<>();
-                    clientReadyListener.addListener(waitFuture);
-                    waitFuture.actionGet(TimeValue.timeValueSeconds(30));
+                    CountDownLatch setupLatch = new CountDownLatch(1);
+                    clientReadyListener.addListener(new LatchedActionListener<>(ActionListener.noop(), setupLatch));
+                    setupLatch.await(BidirectionalBatchExchangeClient.closeWaitTimeoutSeconds(), TimeUnit.SECONDS);
                 } catch (Exception e) {
                     logger.debug("Timeout waiting for server setup during close", e);
                 }

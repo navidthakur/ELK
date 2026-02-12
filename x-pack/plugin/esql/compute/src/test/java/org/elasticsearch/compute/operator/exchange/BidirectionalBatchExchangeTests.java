@@ -87,12 +87,8 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
         this.useMultiNode = MULTI_NODE.equals(nodeMode);
     }
 
-    /**
-     * Settings to use only 1 channel for bidirectional exchange to avoid out-of-order page delivery.
-     * This simplifies testing by ensuring pages are delivered in order without needing complex sorting.
-     */
-    private static final Settings SINGLE_CLIENT_SETTINGS = Settings.builder()
-        .put(ExchangeSourceHandler.CONCURRENT_CLIENTS_SETTING.getKey(), 1)
+    private static final Settings CLIENT_SETTINGS = Settings.builder()
+        .put(ExchangeSourceHandler.CONCURRENT_CLIENTS_SETTING.getKey(), 2)
         .build();
 
     /**
@@ -469,7 +465,7 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
         ActionListener<Void> batchExchangeStatusListener,
         String sessionId,
         List<String> createdWorkerNodeIds
-    ) throws Exception {
+    ) {
         logger.debug(
             "[TEST-CLIENT] Creating BidirectionalBatchExchangeClient with sessionId={}, numServers={}",
             sessionId,
@@ -505,7 +501,7 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
                     infra.serverTransportServices().get(idx),
                     mock(Task.class),
                     infra.clientTransportService().getLocalNode(),
-                    SINGLE_CLIENT_SETTINGS
+                    CLIENT_SETTINGS
                 );
                 server.startWithOperators(
                     driverContext,
@@ -535,7 +531,7 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
             infra.clientTransportService(),
             mockTask,
             batchExchangeStatusListener,
-            SINGLE_CLIENT_SETTINGS,
+            CLIENT_SETTINGS,
             testCallback,
             null, // lookupPlanConsumer
             infra.numServers(), // maxWorkers
@@ -852,12 +848,7 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
             AbstractSimpleTransportTestCase.connectToNode(clientTransportService, serverTransportService.getLocalNode());
             AbstractSimpleTransportTestCase.connectToNode(serverTransportService, clientTransportService.getLocalNode());
 
-            ExchangeService serverExchangeService = new ExchangeService(
-                SINGLE_CLIENT_SETTINGS,
-                threadPool,
-                ThreadPool.Names.SEARCH,
-                blockFactory
-            );
+            ExchangeService serverExchangeService = new ExchangeService(CLIENT_SETTINGS, threadPool, ThreadPool.Names.SEARCH, blockFactory);
             serverExchangeService.registerTransportHandler(serverTransportService);
 
             serverTransportServices.add(serverTransportService);
@@ -865,12 +856,7 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
         }
 
         // Create client exchange service
-        ExchangeService clientExchangeService = new ExchangeService(
-            SINGLE_CLIENT_SETTINGS,
-            threadPool,
-            ThreadPool.Names.SEARCH,
-            blockFactory
-        );
+        ExchangeService clientExchangeService = new ExchangeService(CLIENT_SETTINGS, threadPool, ThreadPool.Names.SEARCH, blockFactory);
         clientExchangeService.registerTransportHandler(clientTransportService);
 
         return new TestInfrastructure(clientTransportService, serverTransportServices, clientExchangeService, serverExchangeServices);
