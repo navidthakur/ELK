@@ -759,41 +759,48 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
             }
         }
 
-        // Wait for all worker responses - this ensures all workers have finished processing
-        for (Worker worker : workers) {
-            // First: wait for setup to complete (success or failure) so requestSent has its final value
-            try {
-                if (worker.setupReadyListener.isDone() == false) {
-                    logger.debug("[LookupJoinClient] Waiting for setup completion for worker={}", worker.workerId);
-                    PlainActionFuture<Void> setupFuture = new PlainActionFuture<>();
-                    worker.setupReadyListener.addListener(setupFuture);
-                    setupFuture.actionGet(TimeValue.timeValueSeconds(30));
-                }
-            } catch (Exception e) {
-                logger.warn("[LookupJoinClient] Timeout or exception waiting for setup completion for worker=" + worker.workerId, e);
-            }
-
-            // Then: if request was sent, wait for server response
-            if (worker.requestSent) {
+        // Wait for all worker responses - this ensures all workers have finished processing.
+        // Skip the wait if a failure is already recorded: the error is already captured and waiting
+        // risks a deadlock assertion when close() is called from a search thread (Driver failure path)
+        // and the response completes on another search thread in the same pool.
+        if (failureRef.get() != null) {
+            logger.debug("[LookupJoinClient] Skipping wait for worker responses - failure already recorded");
+        } else {
+            for (Worker worker : workers) {
+                // First: wait for setup to complete (success or failure) so requestSent has its final value
                 try {
-                    logger.debug(
-                        "[LookupJoinClient] Waiting for server response from worker={}, isDone={}",
-                        worker.workerId,
-                        worker.serverResponseListener.isDone()
-                    );
-                    if (worker.serverResponseListener.isDone() == false) {
-                        PlainActionFuture<Void> waitFuture = new PlainActionFuture<>();
-                        worker.serverResponseListener.addListener(waitFuture);
-                        waitFuture.actionGet(TimeValue.timeValueSeconds(30));
+                    if (worker.setupReadyListener.isDone() == false) {
+                        logger.debug("[LookupJoinClient] Waiting for setup completion for worker={}", worker.workerId);
+                        PlainActionFuture<Void> setupFuture = new PlainActionFuture<>();
+                        worker.setupReadyListener.addListener(setupFuture);
+                        setupFuture.actionGet(TimeValue.timeValueSeconds(30));
                     }
-                    logger.debug("[LookupJoinClient] Server response received from worker={}", worker.workerId);
                 } catch (Exception e) {
-                    logger.warn(
-                        "[LookupJoinClient] Timeout or exception waiting for server response from worker="
-                            + worker.workerId
-                            + " - server may not have finished",
-                        e
-                    );
+                    logger.warn("[LookupJoinClient] Timeout or exception waiting for setup completion for worker=" + worker.workerId, e);
+                }
+
+                // Then: if request was sent, wait for server response
+                if (worker.requestSent) {
+                    try {
+                        logger.debug(
+                            "[LookupJoinClient] Waiting for server response from worker={}, isDone={}",
+                            worker.workerId,
+                            worker.serverResponseListener.isDone()
+                        );
+                        if (worker.serverResponseListener.isDone() == false) {
+                            PlainActionFuture<Void> waitFuture = new PlainActionFuture<>();
+                            worker.serverResponseListener.addListener(waitFuture);
+                            waitFuture.actionGet(TimeValue.timeValueSeconds(30));
+                        }
+                        logger.debug("[LookupJoinClient] Server response received from worker={}", worker.workerId);
+                    } catch (Exception e) {
+                        logger.warn(
+                            "[LookupJoinClient] Timeout or exception waiting for server response from worker="
+                                + worker.workerId
+                                + " - server may not have finished",
+                            e
+                        );
+                    }
                 }
             }
         }
