@@ -133,6 +133,7 @@ public class TopNBenchmark {
             List.of(),
             ClusterSettings.createBuiltInClusterSettings()
         );
+        int[] groupKeys = new int[0];
         return new TopNOperator(
             blockFactory,
             breakerService.getBreaker(CircuitBreaker.REQUEST),
@@ -140,6 +141,7 @@ public class TopNBenchmark {
             elementTypes,
             encoders,
             sortOrders,
+            groupKeys,
             8 * 1024,
             sortedInput ? TopNOperator.InputOrdering.SORTED : TopNOperator.InputOrdering.NOT_SORTED
         );

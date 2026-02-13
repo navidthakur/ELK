@@ -25,6 +25,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.plan.logical.Limit.ESQL_LIMIT_BY;
+
 public class TopNExec extends UnaryExec implements EstimatesRowSize {
     private static final TransportVersion ESQL_TOPN_AVOID_RESORTING = TransportVersion.fromName("esql_topn_avoid_resorting");
 
@@ -53,10 +55,19 @@ public class TopNExec extends UnaryExec implements EstimatesRowSize {
      */
     private final Integer estimatedRowSize;
 
+    private List<Expression> groupings;
+
     private final InputOrdering inputOrdering;
 
-    public TopNExec(Source source, PhysicalPlan child, List<Order> order, Expression limit, Integer estimatedRowSize) {
-        this(source, child, order, limit, estimatedRowSize, Set.of(), InputOrdering.NOT_SORTED);
+    public TopNExec(
+        Source source,
+        PhysicalPlan child,
+        List<Order> order,
+        Expression limit,
+        List<Expression> groupings,
+        Integer estimatedRowSize
+    ) {
+        this(source, child, order, limit, estimatedRowSize, groupings, Set.of(), InputOrdering.NOT_SORTED);
     }
 
     private TopNExec(
@@ -65,9 +76,10 @@ public class TopNExec extends UnaryExec implements EstimatesRowSize {
         List<Order> order,
         Expression limit,
         Integer estimatedRowSize,
+        List<Expression> groupings,
         InputOrdering inputOrdering
     ) {
-        this(source, child, order, limit, estimatedRowSize, Set.of(), inputOrdering);
+        this(source, child, order, limit, estimatedRowSize, groupings, Set.of(), inputOrdering);
     }
 
     private TopNExec(
@@ -76,6 +88,7 @@ public class TopNExec extends UnaryExec implements EstimatesRowSize {
         List<Order> order,
         Expression limit,
         Integer estimatedRowSize,
+        List<Expression> groupings,
         Set<Attribute> docValuesAttributes,
         InputOrdering inputOrdering
     ) {
@@ -85,6 +98,7 @@ public class TopNExec extends UnaryExec implements EstimatesRowSize {
         this.estimatedRowSize = estimatedRowSize;
         this.inputOrdering = inputOrdering;
         this.docValuesAttributes = docValuesAttributes;
+        this.groupings = groupings;
     }
 
     private TopNExec(StreamInput in) throws IOException {
@@ -94,8 +108,13 @@ public class TopNExec extends UnaryExec implements EstimatesRowSize {
             in.readCollectionAsList(org.elasticsearch.xpack.esql.expression.Order::new),
             in.readNamedWriteable(Expression.class),
             in.readOptionalVInt(),
+            List.of(),
             in.getTransportVersion().supports(ESQL_TOPN_AVOID_RESORTING) ? InputOrdering.valueOf(in.readString()) : InputOrdering.NOT_SORTED
         );
+
+        if (in.getTransportVersion().supports(ESQL_LIMIT_BY)) {
+            this.groupings = in.readNamedWriteableCollectionAsList(Expression.class);
+        }
         // docValueAttributes are only used on the data node and never serialized.
     }
 
@@ -106,9 +125,17 @@ public class TopNExec extends UnaryExec implements EstimatesRowSize {
         out.writeCollection(order());
         out.writeNamedWriteable(limit());
         out.writeOptionalVInt(estimatedRowSize());
+
         if (out.getTransportVersion().supports(ESQL_TOPN_AVOID_RESORTING)) {
             out.writeString(inputOrdering.toString());
         }
+
+        if (out.getTransportVersion().supports(ESQL_LIMIT_BY)) {
+            out.writeNamedWriteableCollection(groupings());
+        } else if (groupings.isEmpty() == false) {
+            throw new IllegalArgumentException("LIMIT BY is not supported by all nodes in the cluster");
+        }
+
         // docValueAttributes are only used on the data node and never serialized.
     }
 
@@ -119,24 +146,24 @@ public class TopNExec extends UnaryExec implements EstimatesRowSize {
 
     @Override
     protected NodeInfo<TopNExec> info() {
-        return NodeInfo.create(this, TopNExec::new, child(), order, limit, estimatedRowSize);
+        return NodeInfo.create(this, TopNExec::new, child(), order, limit, groupings, estimatedRowSize);
     }
 
     @Override
     public TopNExec replaceChild(PhysicalPlan newChild) {
-        return new TopNExec(source(), newChild, order, limit, estimatedRowSize, docValuesAttributes, inputOrdering);
+        return new TopNExec(source(), newChild, order, limit, estimatedRowSize, groupings, docValuesAttributes, inputOrdering);
     }
 
     public TopNExec withDocValuesAttributes(Set<Attribute> docValuesAttributes) {
-        return new TopNExec(source(), child(), order, limit, estimatedRowSize, docValuesAttributes, inputOrdering);
+        return new TopNExec(source(), child(), order, limit, estimatedRowSize, groupings, docValuesAttributes, inputOrdering);
     }
 
     public TopNExec withSortedInput() {
-        return new TopNExec(source(), child(), order, limit, estimatedRowSize, docValuesAttributes, InputOrdering.SORTED);
+        return new TopNExec(source(), child(), order, limit, estimatedRowSize, groupings, docValuesAttributes, InputOrdering.SORTED);
     }
 
     public TopNExec withNonSortedInput() {
-        return new TopNExec(source(), child(), order, limit, estimatedRowSize, docValuesAttributes, InputOrdering.NOT_SORTED);
+        return new TopNExec(source(), child(), order, limit, estimatedRowSize, groupings, docValuesAttributes, InputOrdering.NOT_SORTED);
     }
 
     public Expression limit() {
@@ -145,6 +172,10 @@ public class TopNExec extends UnaryExec implements EstimatesRowSize {
 
     public List<Order> order() {
         return order;
+    }
+
+    public List<Expression> groupings() {
+        return groupings;
     }
 
     public Set<Attribute> docValuesAttributes() {
@@ -168,12 +199,12 @@ public class TopNExec extends UnaryExec implements EstimatesRowSize {
         size = Math.max(size, 1);
         return Objects.equals(this.estimatedRowSize, size)
             ? this
-            : new TopNExec(source(), child(), order, limit, size, docValuesAttributes, inputOrdering);
+            : new TopNExec(source(), child(), order, limit, size, groupings, docValuesAttributes, inputOrdering);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), order, limit, estimatedRowSize, docValuesAttributes, inputOrdering);
+        return Objects.hash(super.hashCode(), order, limit, estimatedRowSize, groupings, docValuesAttributes, inputOrdering);
     }
 
     @Override
@@ -185,6 +216,7 @@ public class TopNExec extends UnaryExec implements EstimatesRowSize {
                 && Objects.equals(limit, other.limit)
                 && Objects.equals(estimatedRowSize, other.estimatedRowSize)
                 && Objects.equals(docValuesAttributes, other.docValuesAttributes)
+                && Objects.equals(groupings, other.groupings)
                 && Objects.equals(inputOrdering, other.inputOrdering);
         }
         return equals;

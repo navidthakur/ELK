@@ -9833,6 +9833,324 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
     }
 
     /**
+     * LIMIT BY with a plain attribute should not introduce any synthetic EVAL.
+     * The plan should be the same as the existing testTopNWithGroupingsPlan.
+     */
+    public void testTopNWithGroupingsPlan() {
+        var query = """
+            FROM employees
+            | SORT salary DESC
+            | LIMIT 5 BY languages
+            """;
+
+        var plan = optimizedPlan(query);
+
+        var groupedTopN = as(plan, TopN.class);
+        var limit = as(groupedTopN.limit(), Literal.class);
+        assertThat(limit.value(), equalTo(5));
+        assertThat(groupedTopN.order().size(), equalTo(1));
+
+        assertThat(groupedTopN.groupings(), everyItem(instanceOf(FieldAttribute.class)));
+        assertThat(groupedTopN.groupings().size(), equalTo(1));
+        var groupKey = as(groupedTopN.groupings().getFirst(), FieldAttribute.class);
+        assertThat(groupKey.synthetic(), equalTo(false));
+        assertThat(groupKey.name(), equalTo("languages"));
+
+        var order = as(groupedTopN.order().getFirst(), Order.class);
+        var orderAttr = as(order.child(), FieldAttribute.class);
+        assertThat(orderAttr.name(), equalTo("salary"));
+        assertThat(order.direction(), equalTo(Order.OrderDirection.DESC));
+
+        var esRelation = as(groupedTopN.child(), EsRelation.class);
+        assertThat(esRelation.indexPattern(), equalTo("employees"));
+    }
+
+    /**
+     * LIMIT BY with an expression should extract the expression into a synthetic EVAL.
+     * {@code FROM employees | SORT salary | LIMIT 2 BY languages * 2}
+     * becomes
+     * {@code Project | TopN[groupings=[$$limit_by_ref]] | Eval[$$limit_by = languages * 2] | EsRelation}
+     */
+    public void testTopNWithGroupingsExpressionPlan() {
+        var query = """
+            FROM employees
+            | SORT salary DESC
+            | LIMIT 5 BY languages * 2
+            """;
+
+        var plan = optimizedPlan(query);
+
+        // Project hides the synthetic eval attribute
+        var project = as(plan, Project.class);
+
+        // TopN has the synthetic attribute as grouping
+        var groupedTopN = as(project.child(), TopN.class);
+        var limit = as(groupedTopN.limit(), Literal.class);
+        assertThat(limit.value(), equalTo(5));
+        assertThat(groupedTopN.order().size(), equalTo(1));
+
+        assertThat(groupedTopN.groupings().size(), equalTo(1));
+        var groupKey = as(groupedTopN.groupings().getFirst(), ReferenceAttribute.class);
+
+        var order = as(groupedTopN.order().getFirst(), Order.class);
+        var orderAttr = as(order.child(), FieldAttribute.class);
+        assertThat(orderAttr.name(), equalTo("salary"));
+        assertThat(order.direction(), equalTo(Order.OrderDirection.DESC));
+
+        // Eval computes the expression
+        var eval = as(groupedTopN.child(), Eval.class);
+        assertThat(eval.fields().size(), equalTo(1));
+        var alias = as(eval.fields().getFirst(), Alias.class);
+        assertThat(alias.toAttribute().id(), equalTo(groupKey.id()));
+        assertThat(alias.child(), instanceOf(Mul.class));
+
+        as(eval.child(), EsRelation.class);
+    }
+
+    /**
+     * LIMIT BY with a mix of attributes and expressions should only extract the expression.
+     * {@code FROM employees | SORT salary | LIMIT 2 BY languages, salary * 2}
+     */
+    public void testTopNWithGroupingsMixedPlan() {
+        var query = """
+            FROM employees
+            | SORT salary DESC
+            | LIMIT 5 BY languages, salary * 2
+            """;
+
+        var plan = optimizedPlan(query);
+
+        var project = as(plan, Project.class);
+        var groupedTopN = as(project.child(), TopN.class);
+        assertThat(groupedTopN.groupings().size(), equalTo(2));
+
+        // First grouping is a plain attribute -- no extraction needed
+        var firstGroupKey = as(groupedTopN.groupings().get(0), FieldAttribute.class);
+        assertThat(firstGroupKey.name(), equalTo("languages"));
+
+        // Second grouping is a synthetic reference attribute
+        var secondGroupKey = as(groupedTopN.groupings().get(1), ReferenceAttribute.class);
+
+        // Eval only computes the expression for the second grouping
+        var eval = as(groupedTopN.child(), Eval.class);
+        assertThat(eval.fields().size(), equalTo(1));
+        var alias = as(eval.fields().getFirst(), Alias.class);
+        assertThat(alias.toAttribute().id(), equalTo(secondGroupKey.id()));
+        assertThat(alias.child(), instanceOf(Mul.class));
+
+        as(eval.child(), EsRelation.class);
+    }
+
+    /**
+     * All groupings are foldable -- the LIMIT BY degenerates to a plain LIMIT (TopN with no groupings).
+     */
+    public void testTopNWithGroupingsByConstant() {
+        var query = """
+            FROM employees
+            | SORT salary DESC
+            | LIMIT 5 BY 20 * 5, 10
+            """;
+
+        var plan = optimizedPlan(query);
+
+        // No Project wrapper needed -- no synthetic eval was created
+        var topN = as(plan, TopN.class);
+        assertThat(topN.groupings().size(), equalTo(0));
+        var limit = as(topN.limit(), Literal.class);
+        assertThat(limit.value(), equalTo(5));
+        as(topN.child(), EsRelation.class);
+    }
+
+    /**
+     * Mixed foldable and attribute groupings: the foldable one (42) is pruned, the attribute (languages) remains.
+     */
+    public void testTopNWithGroupingsMixedFoldableAndAttribute() {
+        var query = """
+            FROM employees
+            | SORT salary DESC
+            | LIMIT 5 BY languages, 42
+            """;
+
+        var plan = optimizedPlan(query);
+
+        // No Project wrapper -- the remaining grouping is a plain attribute, no eval needed
+        var topN = as(plan, TopN.class);
+        assertThat(topN.groupings().size(), equalTo(1));
+        var groupKey = as(topN.groupings().getFirst(), FieldAttribute.class);
+        assertThat(groupKey.name(), equalTo("languages"));
+        var limit = as(topN.limit(), Literal.class);
+        assertThat(limit.value(), equalTo(5));
+        as(topN.child(), EsRelation.class);
+    }
+
+    /**
+     * Mixed foldable and expression groupings: the foldable (42) is pruned, the expression (languages * 2) is extracted to eval.
+     */
+    public void testTopNWithGroupingsMixedFoldableAndExpression() {
+        var query = """
+            FROM employees
+            | SORT salary DESC
+            | LIMIT 5 BY languages * 2, 42
+            """;
+
+        var plan = optimizedPlan(query);
+
+        // Project hides the synthetic eval attribute
+        var project = as(plan, Project.class);
+        var topN = as(project.child(), TopN.class);
+        assertThat(topN.groupings().size(), equalTo(1));
+        var groupKey = as(topN.groupings().getFirst(), ReferenceAttribute.class);
+
+        // Eval computes the expression
+        var eval = as(topN.child(), Eval.class);
+        assertThat(eval.fields().size(), equalTo(1));
+        var alias = as(eval.fields().getFirst(), Alias.class);
+        assertThat(alias.toAttribute().id(), equalTo(groupKey.id()));
+
+        as(eval.child(), EsRelation.class);
+    }
+
+    public void testTopNWithGroupingsAndSeveralSorts() {
+        var query = """
+            FROM employees
+            | SORT emp_no DESC
+            | SORT salary DESC
+            | LIMIT 5 BY languages
+            """;
+
+        var plan = optimizedPlan(query);
+
+        var groupedTopN = as(plan, TopN.class);
+        var limit = as(groupedTopN.limit(), Literal.class);
+        assertThat(limit.value(), equalTo(5));
+        assertThat(groupedTopN.order().size(), equalTo(1));
+
+        assertThat(groupedTopN.groupings(), everyItem(instanceOf(FieldAttribute.class)));
+        assertThat(groupedTopN.groupings().size(), equalTo(1));
+        var groupKey = as(groupedTopN.groupings().getFirst(), FieldAttribute.class);
+        assertThat(groupKey.name(), equalTo("languages"));
+
+        var order = as(groupedTopN.order().getFirst(), Order.class);
+        var orderAttr = as(order.child(), FieldAttribute.class);
+        assertThat(orderAttr.name(), equalTo("salary"));
+        assertThat(order.direction(), equalTo(Order.OrderDirection.DESC));
+
+        var esRelation = as(groupedTopN.child(), EsRelation.class);
+        assertThat(esRelation.indexPattern(), equalTo("employees"));
+    }
+
+    public void testTopNWithGroupingsAndNonContiguousSorts() {
+        var query = """
+            FROM employees
+            | SORT emp_no DESC
+            | KEEP emp_no, salary, languages
+            | SORT salary DESC
+            | LIMIT 5 BY languages
+            """;
+
+        var plan = optimizedPlan(query);
+
+        var project = as(plan, Project.class);
+        var projections = project.projections();
+        assertThat(projections.size(), equalTo(3));
+        assertThat(projections.get(0).name(), equalTo("emp_no"));
+        assertThat(projections.get(1).name(), equalTo("salary"));
+        assertThat(projections.get(2).name(), equalTo("languages"));
+
+        var groupedTopN = as(project.child(), TopN.class);
+        var limit = as(groupedTopN.limit(), Literal.class);
+        assertThat(limit.value(), equalTo(5));
+        assertThat(groupedTopN.order().size(), equalTo(1));
+
+        assertThat(groupedTopN.groupings(), everyItem(instanceOf(FieldAttribute.class)));
+        assertThat(groupedTopN.groupings().size(), equalTo(1));
+        var groupKey = as(groupedTopN.groupings().getFirst(), FieldAttribute.class);
+        assertThat(groupKey.name(), equalTo("languages"));
+
+        var order = as(groupedTopN.order().getFirst(), Order.class);
+        var orderAttr = as(order.child(), FieldAttribute.class);
+        assertThat(orderAttr.name(), equalTo("salary"));
+        assertThat(order.direction(), equalTo(Order.OrderDirection.DESC));
+
+        var esRelation = as(groupedTopN.child(), EsRelation.class);
+        assertThat(esRelation.indexPattern(), equalTo("employees"));
+    }
+
+    public void testTopNWithEvalAndNonEvalGroupings() {
+        var query = """
+            FROM employees
+            | SORT emp_no DESC
+            | KEEP emp_no, salary, languages, job
+            | SORT salary DESC
+            | LIMIT 5 BY languages * 2, job
+            """;
+
+        var plan = optimizedPlan(query);
+
+        var project = as(plan, Project.class);
+        var projections = project.projections();
+        assertThat(projections.size(), equalTo(4));
+        assertThat(projections.get(0).name(), equalTo("emp_no"));
+        assertThat(projections.get(1).name(), equalTo("salary"));
+        assertThat(projections.get(2).name(), equalTo("languages"));
+        assertThat(projections.get(3).name(), equalTo("job"));
+
+        var groupedTopN = as(project.child(), TopN.class);
+        var limit = as(groupedTopN.limit(), Literal.class);
+        assertThat(limit.value(), equalTo(5));
+        assertThat(groupedTopN.order().size(), equalTo(1));
+
+        assertThat(groupedTopN.groupings().size(), equalTo(2));
+        var firstGroupKey = as(groupedTopN.groupings().get(0), ReferenceAttribute.class);
+        assertThat(firstGroupKey.synthetic(), equalTo(false));
+        var secondGroupKey = as(groupedTopN.groupings().get(1), FieldAttribute.class);
+        assertThat(secondGroupKey.synthetic(), equalTo(false));
+        assertThat(secondGroupKey.field().getName(), equalTo("job"));
+
+        var eval = as(groupedTopN.child(), Eval.class);
+        assertThat(eval.fields().size(), equalTo(1));
+        var alias = as(eval.fields().getFirst(), Alias.class);
+        assertThat(alias.toAttribute().id(), equalTo(firstGroupKey.id()));
+        as(alias.child(), Mul.class);
+
+        var order = as(groupedTopN.order().getFirst(), Order.class);
+        var orderAttr = as(order.child(), FieldAttribute.class);
+        assertThat(orderAttr.name(), equalTo("salary"));
+        assertThat(order.direction(), equalTo(Order.OrderDirection.DESC));
+
+        var esRelation = as(eval.child(), EsRelation.class);
+        assertThat(esRelation.indexPattern(), equalTo("employees"));
+    }
+
+    public void testTopNWithGroupingsQualifiedNamePlan() {
+        var query = """
+            FROM employees
+            | SORT salary DESC
+            | LIMIT 5 BY [employees].[languages]
+            """;
+
+        var plan = optimizedPlan(query);
+
+        var groupedTopN = as(plan, TopN.class);
+        var limit = as(groupedTopN.limit(), Literal.class);
+        assertThat(limit.value(), equalTo(5));
+        assertThat(groupedTopN.order().size(), equalTo(1));
+
+        assertThat(groupedTopN.groupings(), everyItem(instanceOf(FieldAttribute.class)));
+        assertThat(groupedTopN.groupings().size(), equalTo(1));
+        var groupKey = as(groupedTopN.groupings().getFirst(), FieldAttribute.class);
+        assertThat(groupKey.name(), equalTo("languages"));
+
+        var order = as(groupedTopN.order().getFirst(), Order.class);
+        var orderAttr = as(order.child(), FieldAttribute.class);
+        assertThat(orderAttr.name(), equalTo("salary"));
+        assertThat(order.direction(), equalTo(Order.OrderDirection.DESC));
+
+        var esRelation = as(groupedTopN.child(), EsRelation.class);
+        assertThat(esRelation.indexPattern(), equalTo("employees"));
+    }
+
+    /**
      * SORT followed by LOOKUP JOIN should warn because the order is lost.
      */
     public void testWarnSortBeforeLookupJoin() {

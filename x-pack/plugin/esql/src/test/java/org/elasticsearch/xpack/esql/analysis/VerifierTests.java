@@ -3625,6 +3625,22 @@ public class VerifierTests extends ESTestCase {
         );
     }
 
+    public void testLimitBy() {
+        assertThat(
+            error("""
+                FROM test
+                | LIMIT 5 BY languages
+                """, defaultAnalyzer, VerificationException.class),
+            containsString("When BY is used in LIMIT, the query needs to have a SORT before the LIMIT")
+        );
+
+        assertThat(error("""
+            FROM test
+            | SORT salary DESC
+            | LIMIT 5 BY made_up_attr
+            """, defaultAnalyzer, VerificationException.class), containsString("Unknown column [made_up_attr]"));
+    }
+
     public void testMMRLimitedInput() {
         assumeTrue("MMR requires corresponding capability", EsqlCapabilities.Cap.MMR.isEnabled());
 
