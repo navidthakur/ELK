@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.querydsl.query;
 
 import org.apache.lucene.index.DocValues;
+import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NumericDocValues;
@@ -28,6 +29,7 @@ import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.compute.operator.Warnings;
+import org.elasticsearch.index.EsDocValueSkipper;
 import org.elasticsearch.index.fielddata.FieldData;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.LeafFieldData;
@@ -224,6 +226,13 @@ public final class SingleValueMatchQuery extends Query {
             final LeafReader reader = context.reader();
             final int maxDoc = reader.maxDoc();
             final LeafFieldData lfd = fieldData.load(context);
+            // TODO: check doc values skippers
+            DocValuesSkipper s = reader.getDocValuesSkipper(fieldData.getFieldName());
+            if (s instanceof EsDocValueSkipper skipper) {
+                if (skipper.valueCount() == skipper.docCount() && skipper.docCount() == skipper.maxDocId() - skipper.minDocId()) {
+                    continue;
+                }
+            }
             if (lfd instanceof LeafNumericFieldData) {
                 NumericDocValues singleton = DocValues.unwrapSingleton(reader.getSortedNumericDocValues(fieldData.getFieldName()));
                 if (singleton != null) {
@@ -232,7 +241,6 @@ public final class SingleValueMatchQuery extends Query {
                         continue;
                     }
                 }
-                // TODO: check doc values skippers
                 final PointValues points = reader.getPointValues(fieldData.getFieldName());
                 if (points != null && points.getDocCount() == maxDoc && points.size() == points.getDocCount()) {
                     continue;
@@ -246,7 +254,6 @@ public final class SingleValueMatchQuery extends Query {
                         continue;
                     }
                 }
-                // TODO: check doc values skippers
                 Terms terms = reader.terms(fieldData.getFieldName());
                 if (terms != null && terms.getDocCount() == maxDoc && terms.getSumDocFreq() == terms.getDocCount()) {
                     continue;
