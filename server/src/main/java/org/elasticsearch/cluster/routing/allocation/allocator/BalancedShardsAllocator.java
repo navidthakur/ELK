@@ -265,6 +265,14 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             balancerSettings.completeEarlyOnShardAssignmentChange(),
             logInvalidWeights
         );
+        return explainShardAllocation(balancer, shard, allocation);
+    }
+
+    private ShardAllocationDecision explainShardAllocation(
+        Balancer balancer,
+        final ShardRouting shard,
+        final RoutingAllocation allocation
+    ) {
         AllocateUnassignedDecision allocateUnassignedDecision = AllocateUnassignedDecision.NOT_TAKEN;
         MoveDecision moveDecision = MoveDecision.NOT_TAKEN;
         final ProjectIndex index = new ProjectIndex(allocation, shard);
@@ -277,6 +285,30 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             }
         }
         return new ShardAllocationDecision(allocateUnassignedDecision, moveDecision);
+    }
+
+    @Override
+    public List<ShardAllocationDecision> explainShardAllocations(
+        final List<ShardRouting> shards,
+        final RoutingAllocation allocation,
+        Runnable checkCancel
+    ) {
+        Balancer balancer = new Balancer(
+            writeLoadForecaster,
+            allocation,
+            balancingWeightsFactory.create(),
+            balancerSettings.completeEarlyOnShardAssignmentChange(),
+            logInvalidWeights
+        );
+        checkCancel.run();
+
+        List<ShardAllocationDecision> shardDecisions = new ArrayList<>(shards.size());
+        for (ShardRouting shard : shards) {
+            shardDecisions.add(explainShardAllocation(balancer, shard, allocation));
+            checkCancel.run();
+        }
+
+        return shardDecisions;
     }
 
     private void failAllocationOfNewPrimaries(RoutingAllocation allocation) {
