@@ -1218,6 +1218,9 @@ public class SnapshotsInProgress extends AbstractNamedDiffable<Custom> implement
          */
         @Nullable
         public Entry abort() {
+            if (isClone()) {
+                return abortClone();
+            }
             final Map<ShardId, ShardSnapshotStatus> shardsBuilder = new HashMap<>();
             boolean completed = true;
             boolean allQueued = true;
@@ -1251,6 +1254,35 @@ public class SnapshotsInProgress extends AbstractNamedDiffable<Custom> implement
                 ABORTED_FAILURE_TEXT,
                 userMetadata,
                 version
+            );
+        }
+
+        private Entry abortClone() {
+            final Map<RepositoryShardId, ShardSnapshotStatus> clonesBuilder = new HashMap<>();
+            boolean allQueued = true;
+            for (Map.Entry<RepositoryShardId, ShardSnapshotStatus> shardEntry : shardStatusByRepoShardId.entrySet()) {
+                ShardSnapshotStatus status = shardEntry.getValue();
+                allQueued &= status.state() == ShardState.QUEUED;
+                if (status.state().completed() == false) {
+                    final String nodeId = status.nodeId();
+                    final var newState = nodeId == null ? ShardState.FAILED : ShardState.ABORTED;
+                    status = new ShardSnapshotStatus(nodeId, newState, status.generation(), "aborted by snapshot deletion");
+                }
+                clonesBuilder.put(shardEntry.getKey(), status);
+            }
+            if (allQueued) {
+                return null;
+            }
+            return Entry.createClone(
+                snapshot,
+                completed(clonesBuilder.values()) ? (hasFailures(clonesBuilder) ? State.FAILED : State.SUCCESS) : State.ABORTED,
+                indices,
+                startTime,
+                repositoryStateId,
+                failure,
+                version,
+                source,
+                clonesBuilder
             );
         }
 
