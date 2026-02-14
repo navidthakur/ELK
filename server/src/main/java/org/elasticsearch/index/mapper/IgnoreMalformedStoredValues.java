@@ -10,7 +10,10 @@
 package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.document.StoredField;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 
@@ -22,12 +25,44 @@ import java.util.stream.Stream;
 import static java.util.Collections.emptyList;
 
 /**
- * Saves malformed values to stored fields so they can be loaded for synthetic
- * {@code _source}.
+ * Saves malformed values to stored fields or binary doc values so they can be loaded for synthetic {@code _source}.
  */
 public abstract class IgnoreMalformedStoredValues {
 
     public static final String IGNORE_MALFORMED_FIELD_NAME_SUFFIX = "._ignore_malformed";
+
+    /**
+     * Stores a malformed value in binary doc values (new indices) or in stored fields (old indices) in order to support synthetic source.
+     */
+    public static void saveMalformedValueForSyntheticSource(DocumentParserContext context, String fieldPath, XContentParser parser)
+        throws IOException {
+        IndexVersion indexVersion = context.indexSettings().getIndexVersionCreated();
+        if (indexVersion.onOrAfter(IndexVersions.STORE_IGNORED_MALFORMED_IN_BINARY_DOC_VALUES)) {
+            BytesRef encoded = XContentDataHelper.encodeToken(parser);
+            saveToBinaryDocValues(context, fieldPath, encoded);
+        } else {
+            context.doc().add(storedField(fieldPath, parser));
+        }
+    }
+
+    /**
+     * Stores a malformed value in binary doc values (new indices) or in stored fields (old indices) in order to support synthetic source.
+     */
+    public static void saveMalformedValueForSyntheticSource(DocumentParserContext context, String fieldPath, XContentBuilder builder)
+        throws IOException {
+        IndexVersion indexVersion = context.indexSettings().getIndexVersionCreated();
+        if (indexVersion.onOrAfter(IndexVersions.STORE_IGNORED_MALFORMED_IN_BINARY_DOC_VALUES)) {
+            BytesRef encoded = XContentDataHelper.encodeXContentBuilder(builder);
+            saveToBinaryDocValues(context, fieldPath, encoded);
+        } else {
+            context.doc().add(storedField(fieldPath, builder));
+        }
+    }
+
+    private static void saveToBinaryDocValues(DocumentParserContext context, String fieldPath, BytesRef encoded) {
+        final String fieldName = name(fieldPath);
+        MultiValuedBinaryDocValuesField.SeparateCount.addToSeparateCountMultiBinaryFieldInDoc(context.doc(), fieldName, encoded, true);
+    }
 
     /**
      * Creates a stored field that stores malformed data to be used in synthetic source.
@@ -68,10 +103,30 @@ public abstract class IgnoreMalformedStoredValues {
     }
 
     /**
+     * Build the appropriate {@link IgnoreMalformedStoredValues} for loading malformed values during synthetic source reconstruction.
+     * Uses binary doc values for new indices and stored fields for old indices.
+     */
+    public static IgnoreMalformedStoredValues forSyntheticSource(String fieldName, IndexVersion indexVersion) {
+        if (indexVersion.onOrAfter(IndexVersions.STORE_IGNORED_MALFORMED_IN_BINARY_DOC_VALUES)) {
+            return new DocValues(fieldName);
+        } else {
+            return new Stored(fieldName);
+        }
+    }
+
+    /**
      * A {@link Stream} mapping stored field paths to a place to put them
      * so they can be included in the next document.
      */
     public abstract Stream<Map.Entry<String, SourceLoader.SyntheticFieldLoader.StoredFieldLoader>> storedFieldLoaders();
+
+    /**
+     * Create a doc values loader for loading malformed values from binary doc values.
+     * Returns {@code null} if this implementation does not use doc values or if there are no doc values to load.
+     */
+    public SourceLoader.SyntheticFieldLoader.DocValuesLoader docValuesLoader(LeafReader reader) throws IOException {
+        return null;
+    }
 
     /**
      * How many values has this field loaded for this document?
@@ -142,6 +197,45 @@ public abstract class IgnoreMalformedStoredValues {
         @Override
         public void reset() {
             values = emptyList();
+        }
+    }
+
+    private static class DocValues extends IgnoreMalformedStoredValues {
+
+        private final BinaryDocValuesSyntheticFieldLoaderLayer delegate;
+
+        DocValues(String fieldName) {
+            this.delegate = new BinaryDocValuesSyntheticFieldLoaderLayer(name(fieldName)) {
+                @Override
+                protected void writeValue(XContentBuilder b, BytesRef value) throws IOException {
+                    XContentDataHelper.decodeAndWrite(b, value);
+                }
+            };
+        }
+
+        @Override
+        public Stream<Map.Entry<String, SourceLoader.SyntheticFieldLoader.StoredFieldLoader>> storedFieldLoaders() {
+            return Stream.empty();
+        }
+
+        @Override
+        public SourceLoader.SyntheticFieldLoader.DocValuesLoader docValuesLoader(LeafReader reader) throws IOException {
+            return delegate.docValuesLoader(reader, null);
+        }
+
+        @Override
+        public int count() {
+            return (int) delegate.valueCount();
+        }
+
+        @Override
+        public void write(XContentBuilder b) throws IOException {
+            delegate.write(b);
+        }
+
+        @Override
+        public void reset() {
+            // no-op: BinaryDocValuesSyntheticFieldLoaderLayer resets state on advanceToDoc
         }
     }
 

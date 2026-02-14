@@ -494,8 +494,10 @@ public class AggregateMetricDoubleFieldMapperTests extends MapperTestCase {
         {
             expected.startArray("field");
             expected.startObject().field("min", 10.0).field("max", 100.0).endObject();
-            expected.startObject().field("max", 200).field("min", 20).endObject();
+            // Malformed values stored in binary doc values are sorted by encoded byte representation.
+            // Strings sort before objects in JSON encoding.
             expected.value(randomString);
+            expected.startObject().field("max", 200).field("min", 20).endObject();
             expected.endArray();
         }
         expected.endObject();

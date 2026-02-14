@@ -246,7 +246,7 @@ histogram with synthetic source and ignore_malformed:
           "counts": [ 2 ]
         },
           { "centroids": [ 1.0 ], "counts": [ 1 ], "hello": "world" },
-          123, 456, "fox" ]
+          "fox", 123, 456 ]
 ---
 TDigest with synthetic source and empty digest:
   - requires:
