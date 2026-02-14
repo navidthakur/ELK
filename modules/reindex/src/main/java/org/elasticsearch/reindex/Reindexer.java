@@ -19,6 +19,7 @@ import org.apache.http.impl.nio.reactor.IOReactorConfig;
 import org.apache.http.message.BasicHeader;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.Version;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.bulk.BulkItemResponse;
@@ -49,15 +50,18 @@ import org.elasticsearch.index.reindex.BulkByScrollResponse;
 import org.elasticsearch.index.reindex.BulkByScrollTask;
 import org.elasticsearch.index.reindex.ReindexAction;
 import org.elasticsearch.index.reindex.ReindexRequest;
+import org.elasticsearch.index.reindex.RejectAwareActionListener;
 import org.elasticsearch.index.reindex.RemoteInfo;
 import org.elasticsearch.index.reindex.ScrollableHitSource;
 import org.elasticsearch.index.reindex.WorkerBulkByScrollTaskState;
+import org.elasticsearch.reindex.remote.RemoteReindexingUtils;
 import org.elasticsearch.reindex.remote.RemoteScrollableHitSource;
 import org.elasticsearch.script.CtxMap;
 import org.elasticsearch.script.ReindexMetadata;
 import org.elasticsearch.script.ReindexScript;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.script.ScriptService;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
@@ -78,6 +82,7 @@ import java.util.function.LongSupplier;
 import static java.util.Collections.emptyList;
 import static java.util.Collections.synchronizedList;
 import static org.elasticsearch.index.VersionType.INTERNAL;
+import static org.elasticsearch.reindex.TransportReindexAction.REINDEX_PIT_SEARCH_ENABLED;
 
 public class Reindexer {
 
@@ -90,6 +95,7 @@ public class Reindexer {
     private final ScriptService scriptService;
     private final ReindexSslConfig reindexSslConfig;
     private final ReindexMetrics reindexMetrics;
+    Version remoteVersion;
 
     Reindexer(
         ClusterService clusterService,
@@ -107,6 +113,49 @@ public class Reindexer {
         this.scriptService = scriptService;
         this.reindexSslConfig = reindexSslConfig;
         this.reindexMetrics = reindexMetrics;
+    }
+
+    /**
+     * If we're reindexing from a remote cluster, then we look up the remote version and save it to {@link #remoteVersion}
+     * Otherwise, we set {@link #remoteVersion} as null
+     * @param listener The listener to complete once we've determined the remote cluster version.
+     *                 This is typically the reindexing request itself.
+     */
+    public void lookupRemoteVersion(Task task, ReindexRequest request, ActionListener<Void> listener) {
+        // If we're reindexing from a remote source, then we need to determine the remote version to decide whether we use
+        // scroll search or point-in-time search
+        if (REINDEX_PIT_SEARCH_ENABLED && request.getRemoteInfo() != null) {
+            RejectAwareActionListener<Version> rejectAwareListener = new RejectAwareActionListener<>() {
+                @Override
+                public void onResponse(Version version) {
+                    remoteVersion = version;
+                    // The listener onResponse will call subsequent reindexing methods. However, the remoteVersion will now be present as a
+                    // class variable rather than a parameter
+                    listener.onResponse(null);
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    listener.onFailure(e);
+                }
+
+                @Override
+                public void onRejection(Exception e) {
+                    // No rejection concept in ActionListener, therefore treating as failure
+                    listener.onFailure(e);
+                }
+            };
+
+            RemoteInfo remoteInfo = request.getRemoteInfo();
+            assert reindexSslConfig != null : "Reindex ssl config must be set";
+            RestClient restClient = buildRestClient(remoteInfo, reindexSslConfig, task.getId(), synchronizedList(new ArrayList<>()));
+            RemoteReindexingUtils.lookupRemoteVersion(rejectAwareListener, threadPool, restClient);
+        }
+        // We're reindexing from the same cluster, so we set the remote version to null
+        else {
+            remoteVersion = null;
+            listener.onResponse(null);
+        }
     }
 
     public void initTask(BulkByScrollTask task, ReindexRequest request, ActionListener<Void> listener) {
