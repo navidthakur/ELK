@@ -1771,9 +1771,9 @@ final class ES819TSDBDocValuesProducer extends DocValuesProducer {
             } else if (type == ES819TSDBDocValuesFormat.BINARY) {
                 binaries.put(info.number, readBinary(meta, version));
             } else if (type == ES819TSDBDocValuesFormat.SORTED) {
-                sorted.put(info.number, readSorted(meta, numericBlockShift));
+                sorted.put(info.number, readSorted(version, meta, numericBlockShift));
             } else if (type == ES819TSDBDocValuesFormat.SORTED_SET) {
-                sortedSets.put(info.number, readSortedSet(meta, numericBlockShift));
+                sortedSets.put(info.number, readSortedSet(version, meta, numericBlockShift));
             } else if (type == ES819TSDBDocValuesFormat.SORTED_NUMERIC) {
                 sortedNumerics.put(info.number, readSortedNumeric(meta, numericBlockShift));
             } else {
@@ -1896,21 +1896,26 @@ final class ES819TSDBDocValuesProducer extends DocValuesProducer {
         return entry;
     }
 
-    private static SortedEntry readSorted(IndexInput meta, int numericBlockShift) throws IOException {
+    private static SortedEntry readSorted(int version, IndexInput meta, int numericBlockShift) throws IOException {
         SortedEntry entry = new SortedEntry();
         entry.ordsEntry = new NumericEntry();
-        readNumeric(meta, entry.ordsEntry, numericBlockShift);
         entry.termsDictEntry = new TermsDictEntry();
-        readTermDict(meta, entry.termsDictEntry);
+        if (version >= ES819TSDBDocValuesFormat.VERSION_DICT_THEN_ORDS) {
+            readTermDict(meta, entry.termsDictEntry);
+            readNumeric(meta, entry.ordsEntry, numericBlockShift);
+        } else {
+            readNumeric(meta, entry.ordsEntry, numericBlockShift);
+            readTermDict(meta, entry.termsDictEntry);
+        }
         return entry;
     }
 
-    private static SortedSetEntry readSortedSet(IndexInput meta, int numericBlockShift) throws IOException {
+    private static SortedSetEntry readSortedSet(int version, IndexInput meta, int numericBlockShift) throws IOException {
         SortedSetEntry entry = new SortedSetEntry();
         byte multiValued = meta.readByte();
         switch (multiValued) {
             case 0: // singlevalued
-                entry.singleValueEntry = readSorted(meta, numericBlockShift);
+                entry.singleValueEntry = readSorted(version, meta, numericBlockShift);
                 return entry;
             case 1: // multivalued
                 break;
