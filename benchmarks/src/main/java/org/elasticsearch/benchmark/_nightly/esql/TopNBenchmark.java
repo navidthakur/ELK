@@ -141,7 +141,8 @@ public class TopNBenchmark {
             encoders,
             sortOrders,
             8 * 1024,
-            sortedInput ? TopNOperator.InputOrdering.SORTED : TopNOperator.InputOrdering.NOT_SORTED
+            sortedInput ? TopNOperator.InputOrdering.SORTED : TopNOperator.InputOrdering.NOT_SORTED,
+            null  // NOCOMMIT optionally enable this. Should have small effect. But measure it to be sure.
         );
     }
 
