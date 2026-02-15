@@ -468,27 +468,25 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         var stub = as(agg.child(), StubRelation.class);
     }
 
-    /*
-     * Project[[emp_no{f}#26, salaryK{r}#4, count{r}#6, min{r}#19]]
-     * \_TopN[[Order[emp_no{f}#26,ASC,LAST]],5[INTEGER]]
-     *   \_InlineJoin[LEFT,[salaryK{r}#4],[salaryK{r}#4]]
-     *     |_Project[[_meta_field{f}#32, emp_no{f}#26, first_name{f}#27, gender{f}#28, hire_date{f}#33, job{f}#34, job.raw{f}#35,
-     *              languages{f}#29, last_name{f}#30, long_noidx{f}#36, salary{f}#31, count{r}#6, salaryK{r}#4, hire_date_string{r}#10,
-     *              date{r}#15]]
-     *     | \_Dissect[hire_date_string{r}#10,Parser[pattern=%{date}, appendSeparator=,
-     *            parser=org.elasticsearch.dissect.DissectParser@77d1afc3],[date{r}#15]] <-- TODO: Dissect & Eval could/should be dropped
-     *     |   \_Eval[[TOSTRING(hire_date{f}#33) AS hire_date_string#10]]
-     *     |     \_InlineJoin[LEFT,[salaryK{r}#4],[salaryK{r}#4]]
-     *     |       |_Eval[[salary{f}#31 / 10000[INTEGER] AS salaryK#4]]
-     *     |       | \_EsRelation[test][_meta_field{f}#32, emp_no{f}#26, first_name{f}#27, ..]
-     *     |       \_Aggregate[[salaryK{r}#4],[COUNT(*[KEYWORD],true[BOOLEAN]) AS count#6, salaryK{r}#4]]
-     *     |         \_StubRelation[[_meta_field{f}#32, emp_no{f}#26, first_name{f}#27, gender{f}#28, hire_date{f}#33, job{f}#34,
-     *                      job.raw{f}#35, languages{f}#29, last_name{f}#30, long_noidx{f}#36, salary{f}#31, salaryK{r}#4]]
-     *     \_Aggregate[[salaryK{r}#4],[MIN($$MV_COUNT(langua>$MIN$0{r$}#37,true[BOOLEAN]) AS min#19, salaryK{r}#4]]
-     *       \_Eval[[MVCOUNT(languages{f}#29) AS $$MV_COUNT(langua>$MIN$0#37]]
-     *         \_StubRelation[[_meta_field{f}#32, emp_no{f}#26, first_name{f}#27, gender{f}#28, hire_date{f}#33, job{f}#34, job.raw{f}#35,
-     *              languages{f}#29, last_name{f}#30, long_noidx{f}#36, salary{f}#31, count{r}#6, salaryK{r}#4, sum{r}#13,
-     *              hire_date_string{r}#10, date{r}#15, $$MV_COUNT(langua>$MIN$0{r$}#37]]
+    /**
+     * Expects
+     * <pre>{@code
+     * Project[[emp_no{f}#27, salaryK{r}#5, count{r}#7, min{r}#20]]
+     * \_TopN[[Order[emp_no{f}#27,ASC,LAST]],5[INTEGER],false]
+     *   \_InlineJoin[LEFT,[salaryK{r}#5],[salaryK{r}#5]]
+     *     |_Project[[emp_no{f}#27, languages{f}#30, count{r}#7, salaryK{r}#5]]
+     *     | \_InlineJoin[LEFT,[salaryK{r}#5],[salaryK{r}#5]]
+     *     |   |_Eval[[salary{f}#32 / 10000[INTEGER] AS salaryK#5]]
+     *     |   | \_EsRelation[employees][_meta_field{f}#33, emp_no{f}#27, first_name{f}#28, ..]
+     *     |   \_Aggregate[[salaryK{r}#5],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS count#7, salaryK{r}#5]]
+     *     |     \_StubRelation[[_meta_field{f}#33, emp_no{f}#27, first_name{f}#28, gender{f}#29, hire_date{f}#34, job{f}#35, job.raw{f}#36,
+     *            languages{f}#30, last_name{f}#31, long_noidx{f}#37, salary{f}#32, salaryK{r}#5]]
+     *     \_Aggregate[[salaryK{r}#5],[MIN($$MV_COUNT(langua>$MIN$0{r$}#38,true[BOOLEAN],PT0S[TIME_DURATION]) AS min#20, salaryK{r}#5]]
+     *       \_Eval[[MVCOUNT(languages{f}#30) AS $$MV_COUNT(langua>$MIN$0#38]]
+     *         \_StubRelation[[_meta_field{f}#33, emp_no{f}#27, first_name{f}#28, gender{f}#29, hire_date{f}#34, job{f}#35, job.raw{f}#36,
+     *         languages{f}#30, last_name{f}#31, long_noidx{f}#37, salary{f}#32, count{r}#7, salaryK{r}#5, sum{r}#14,
+     *         hire_date_string{r}#11, date{r}#16, $$MV_COUNT(langua>$MIN$0{r$}#38]]
+     * }</pre>
      */
     public void testTripleInlineStatsMultipleAssignmentsGetsPrunedPartially() {
         // TODO: reenable 1st sort, pull the 2nd further up when #132417 is in
@@ -533,14 +531,13 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         assertThat(Expressions.names(outerinline.output()), is(expectedOutterOutput));
         // outer left
         var outerProject = as(outerinline.left(), Project.class);
-        var dissect = as(outerProject.child(), Dissect.class);
-        var eval = as(dissect.child(), Eval.class);
-        var innerinline = as(eval.child(), InlineJoin.class);
+        // Dissect and Eval(hire_date_string) have been pruned since 'date' field is not used
+        var innerinline = as(outerProject.child(), InlineJoin.class);
         var expectedInnerOutput = new ArrayList<>(employeesFields);
         expectedInnerOutput.addAll(List.of("count", "salaryK"));
         assertThat(Expressions.names(innerinline.output()), is(expectedInnerOutput));
         // inner left
-        eval = as(innerinline.left(), Eval.class);
+        var eval = as(innerinline.left(), Eval.class);
         var relation = as(eval.child(), EsRelation.class);
         // inner right
         var agg = as(innerinline.right(), Aggregate.class);
@@ -551,13 +548,13 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         stub = as(eval.child(), StubRelation.class);
     }
 
-    /*
-     * Project[[emp_no{f}#917]]
-     * \_TopN[[Order[emp_no{f}#917,ASC,LAST]],5[INTEGER]]
-     *   \_Dissect[hire_date_string{r}#898,Parser[pattern=%{date}, appendSeparator=,
-     *          parser=org.elasticsearch.dissect.DissectParser@46132aa7],[date{r}#903]] <-- TODO: Dissect & Eval could/should be dropped
-     *     \_Eval[[TOSTRING(hire_date{f}#918) AS hire_date_string#898]]
-     *       \_EsRelation[employees][emp_no{f}#917, hire_date{f}#918, languages{f}#913, ..]
+    /**
+     * Expects
+     * <pre>{@code
+     * Project[[emp_no{f}#24]]
+     * \_TopN[[Order[emp_no{f}#24,ASC,LAST]],5[INTEGER],false]
+     *   \_EsRelation[employees][_meta_field{f}#30, emp_no{f}#24, first_name{f}#25, ..]
+     * }</pre>
      */
     public void testTripleInlineStatsMultipleAssignmentsGetsPrunedEntirely() {
         // same as the above query, but only keep emp_no
@@ -582,9 +579,8 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         var project = as(plan, Project.class);
         assertThat(Expressions.names(project.projections()), is(List.of("emp_no")));
         var topN = as(project.child(), TopN.class);
-        var dissect = as(topN.child(), Dissect.class);
-        var eval = as(dissect.child(), Eval.class);
-        var relation = as(eval.child(), EsRelation.class);
+        // Dissect and Eval(hire_date_string) have been pruned since 'date' field is not used
+        var relation = as(topN.child(), EsRelation.class);
     }
 
     /*
@@ -958,20 +954,17 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
     }
 
     /**
+     * <pre>{@code
      * Limit[10000[INTEGER],false,false]
      * \_Aggregate[[],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS count(*)#36, COUNT(emp_no{r}#109,true[BOOLEAN],PT0S[
-     * TIME_DURATION]) AS d#39,MAX(_fork{r}#124,true[BOOLEAN],PT0S[TIME_DURATION]) AS m#42,
-     *          COUNT(s{r}#119,true[BOOLEAN],PT0S[TIME_DURATION]) AS ls#45]]
+     * TIME_DURATION]) AS d#39, MAX(_fork{r}#124,true[BOOLEAN],PT0S[TIME_DURATION]) AS m#42, COUNT(s{r}#119,true[BOOLEAN],PT0S[
+     * TIME_DURATION]) AS ls#45]]
      *   \_Fork[[emp_no{r}#109, s{r}#119, _fork{r}#124]]
      *     |_Project[[emp_no{f}#46, s{r}#6, _fork{r}#7]]
-     *     | \_Eval[[fork1[KEYWORD] AS _fork#7]]
-     *     |   \_Dissect[a{r}#21,Parser[pattern=%{x} %{y} %{z}, appendSeparator=, parser=org.elasticsearch.dissect.DissectParser@53c057b
-     * 1],[x{r}#22, y{r}#23, z{r}#24]]
-     *     |     \_Eval[[10[INTEGER] AS s#6, CONCAT(first_name{f}#47, [KEYWORD],TOSTRING(emp_no{f}#46), [KEYWORD],last_name{f}#50) AS
-     * a#21]]
-     *     |       \_Limit[1000[INTEGER],false,false]
-     *     |         \_Filter[IN(10048[INTEGER],10081[INTEGER],emp_no{f}#46)]
-     *     |           \_EsRelation[employees][_meta_field{f}#52, emp_no{f}#46, first_name{f}#47, ..]
+     *     | \_Eval[[10[INTEGER] AS s#6, fork1[KEYWORD] AS _fork#7]]
+     *     |   \_Limit[1000[INTEGER],false,false]
+     *     |     \_Filter[IN(10048[INTEGER],10081[INTEGER],emp_no{f}#46)]
+     *     |       \_EsRelation[employees][_meta_field{f}#52, emp_no{f}#46, first_name{f}#47, ..]
      *     |_Project[[emp_no{r}#91, s{r}#101, _fork{r}#7]]
      *     | \_Eval[[fork2[KEYWORD] AS _fork#7, null[INTEGER] AS emp_no#91, null[INTEGER] AS s#101]]
      *     |   \_Limit[1000[INTEGER],false,false]
@@ -987,6 +980,7 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
      *         \_Limit[1000[INTEGER],false,false]
      *           \_Filter[IN(10048[INTEGER],10081[INTEGER],emp_no{f}#79)]
      *             \_EsRelation[employees][_meta_field{f}#85, emp_no{f}#79, first_name{f}#80, ..]
+     * }</pre>
      */
     public void testPruneColumnsInForkBranchesPruneIfAggregation() {
         var query = """
@@ -1013,12 +1007,10 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         var firstBranch = fork.children().getFirst();
         var firstBranchProject = as(firstBranch, Project.class);
         assertThat(firstBranchProject.projections().size(), equalTo(3));
+        // Dissect and Eval(a) have been pruned since x, y, z fields are not used in the final aggregation
         var evalInFirstBranch = as(firstBranchProject.child(), Eval.class);
-        var dissect = as(evalInFirstBranch.child(), Dissect.class);
-        assertThat(Expressions.names(dissect.extractedFields()), containsInAnyOrder("x", "y", "z"));
-        var evalAfterDissect = as(dissect.child(), Eval.class);
-        assertThat(Expressions.names(evalAfterDissect.fields()), containsInAnyOrder("a", "s"));
-        var limitInFirstBranch = as(evalAfterDissect.child(), Limit.class);
+        assertThat(Expressions.names(evalInFirstBranch.fields()), containsInAnyOrder("s", "_fork"));
+        var limitInFirstBranch = as(evalInFirstBranch.child(), Limit.class);
         var filterInFirstBranch = as(limitInFirstBranch.child(), Filter.class);
         var firstBranchRelation = as(filterInFirstBranch.child(), EsRelation.class);
         assertThat(
@@ -1029,6 +1021,7 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         var secondBranch = fork.children().get(1);
         var secondBranchProject = as(secondBranch, Project.class);
         assertThat(secondBranchProject.projections().size(), equalTo(3));
+        // x, y, z from STATS are pruned since they are not used in the final aggregation
         var evalInSecondBranch = as(secondBranchProject.child(), Eval.class);
         var limitInSecondBranch = as(evalInSecondBranch.child(), Limit.class);
         var localRelation = as(limitInSecondBranch.child(), LocalRelation.class);
@@ -1041,6 +1034,7 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         var thirdBranchProject = as(thirdBranch, Project.class);
         assertThat(thirdBranchProject.projections().size(), equalTo(3));
         assertThat(Expressions.names(thirdBranchProject.projections()), containsInAnyOrder("emp_no", "s", "_fork"));
+        // x (= last_name) is pruned since it is not used in the final aggregation
         var evalInThirdBranch = as(thirdBranchProject.child(), Eval.class);
         var topNInThirdBranch = as(evalInThirdBranch.child(), TopN.class);
         var evalBeforeTopN = as(topNInThirdBranch.child(), Eval.class);
@@ -1055,6 +1049,7 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         var fourthBranchProject = as(fourthBranch, Project.class);
         assertThat(fourthBranchProject.projections().size(), equalTo(3));
         assertThat(Expressions.names(fourthBranchProject.projections()), containsInAnyOrder("emp_no", "s", "_fork"));
+        // x (= "abc") and y (= "aaa") are pruned since they are not used in the final aggregation
         var evalInFourthBranch = as(fourthBranchProject.child(), Eval.class);
         var limitInFourthBranch = as(evalInFourthBranch.child(), Limit.class);
         var filterInFourthBranch = as(limitInFourthBranch.child(), Filter.class);
@@ -1699,12 +1694,14 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         assertThat(syntheticField.dataType(), equalTo(LONG));
     }
 
-    /*
+    /**
+     * Expects
+     * <pre>{@code
      * Limit[1000[INTEGER],false,false]
-     * \_Project[[id{f}#12]]
-     *   \_Dissect[x{r}#5,Parser[pattern=%{foo}, appendSeparator=, parser=org.elasticsearch.dissect.DissectParser@18e5d3b5],[foo{r}#6]]
-     *     \_Project[[id{f}#12, $$languages$converted_to$keyword{f$}#14, $$languages$converted_to$keyword{f$}#14 AS x#5]]
-     *       \_EsRelation[union_types_index*][!first_name, id{f}#12, !languages, !last_name, !sal..]
+     * \_Project[[id{f}#11]]
+     *   \_Project[[id{f}#11]]
+     *     \_EsRelation[union_types_index*][!first_name, id{f}#11, !languages, !last_name, !sal..]
+     * }</pre>
      */
     public void testPruneColumnsInProject_WithDissect() {
         var query = """
@@ -1742,20 +1739,16 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
 
         var prunedProject = new PruneColumns().apply(prunedEval);
 
+        // Dissect has been fully pruned since 'foo' field is not used
         topLimit = as(prunedProject, Limit.class);
         topProject = as(topLimit.child(), Project.class);
         assertThat(topProject.projections().size(), equalTo(1));
         assertThat(Expressions.names(topProject.projections()), contains("id"));
-        dissect = as(topProject.child(), Dissect.class);
-        project = as(dissect.child(), Project.class);
-        assertThat(project.projections().size(), equalTo(3));
-        assertThat(Expressions.names(project.projections()), contains("id", "$$languages$converted_to$keyword", "x"));
+        project = as(topProject.child(), Project.class);
+        assertThat(project.projections().size(), equalTo(1));
+        assertThat(Expressions.names(project.projections()), contains("id"));
         EsRelation relation = as(project.child(), EsRelation.class);
         assertCommonIncompatibleDataTypesEsRelation(relation);
-        var relationOutput = relation.output();
-        var syntheticField = relationOutput.get(5);
-        assertThat(syntheticField.name(), equalTo("$$languages$converted_to$keyword"));
-        assertThat(syntheticField.dataType(), equalTo(KEYWORD));
     }
 
     public static void assertCommonIncompatibleDataTypesEsRelation(EsRelation relation) {
@@ -1773,4 +1766,654 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         assertThat(relationOutput.get(4).name(), equalTo("salary_change"));
         assertThat(relationOutput.get(4).dataType(), equalTo(UNSUPPORTED));
     }
+
+    /**
+     * Expects
+     * <pre>{@code
+     * Project[[date{r}#5]]
+     * \_Dissect[message{r}#4,Parser[pattern=%{date} - %{level} - %{ip}, appendSeparator=, parser=org.elasticsearch.dissect.Diss
+     * ectParser@9fe14a1],[date{r}#5]]
+     *   \_Limit[1000[INTEGER],false,false]
+     *     \_LocalRelation[[message{r}#4],Page{blocks=[BytesRefVectorBlock[vector=ConstantBytesRefVector[positions=1, value=[32 30 32 33 2
+     * d 30 31 2d 32 33 54 31 32 3a 31 35 3a 30 30 5a 20 2d 20 65 72 72 6f 72 20 2d 20 31 39 32 2e 31 36 38 2e 31 2e 31]]]]}]
+     * }</pre>
+     */
+    public void testPartiallyPruneDissectFields() {
+        var plan = plan("""
+            ROW message = "2023-01-23T12:15:00Z - error - 192.168.1.1"
+            | DISSECT message "%{date} - %{level} - %{ip}"
+            | KEEP date
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(Expressions.names(project.projections()), contains("date"));
+        var dissect = as(project.child(), Dissect.class);
+        // 'level' and 'ip' are pruned, only 'date' remains
+        assertThat(Expressions.names(dissect.extractedFields()), contains("date"));
+        var limit = as(dissect.child(), Limit.class);
+        as(limit.child(), LocalRelation.class);
+    }
+
+    /**
+     * Expects
+     * <pre>{@code
+     * Project[[message{r}#46]]
+     * \_Limit[1000[INTEGER],false,false]
+     *   \_LocalRelation[[message{r}#46],Page{blocks=[BytesRefVectorBlock[vector=ConstantBytesRefVector[positions=1, value=...]]]}]
+     * }</pre>
+     */
+    public void testPruneAllDissectFields() {
+        var plan = plan("""
+            ROW message = "2023-01-23T12:15:00Z - error - 192.168.1.1"
+            | DISSECT message "%{date} - %{level} - %{ip}"
+            | KEEP message
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(Expressions.names(project.projections()), contains("message"));
+        var limit = as(project.child(), Limit.class);
+        // Dissect is completely removed since 'date', 'level' and 'ip' are not used
+        as(limit.child(), LocalRelation.class);
+    }
+
+    /**
+     * Expects
+     * <pre>{@code
+     * Limit[1000[INTEGER],false,false]
+     * \_Aggregate[[extracted_last{r}#8],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS count#12, extracted_last{r}#8]]
+     *   \_Dissect[full_name{r}#6,Parser[pattern=%{extracted_first} %{extracted_last}, appendSeparator=, parser=org.elasticsearch.
+     * dissect.DissectParser@5e96c621],[extracted_last{r}#8]]
+     *     \_Eval[[CONCAT(first_name{f}#14, [KEYWORD],last_name{f}#17) AS full_name#6]]
+     *       \_EsRelation[test][_meta_field{f}#19, emp_no{f}#13, first_name{f}#14, ..]
+     * }</pre>
+     */
+    public void testPartiallyPruneDissectFieldsInAgg() {
+        var plan = plan("""
+            FROM test
+            | EVAL full_name = CONCAT(first_name, " ", last_name)
+            | DISSECT full_name "%{extracted_first} %{extracted_last}"
+            | STATS count = COUNT(*) BY extracted_last
+            """);
+
+        var limit = as(plan, Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        assertThat(Expressions.names(agg.aggregates()), contains("count", "extracted_last"));
+        var dissect = as(agg.child(), Dissect.class);
+        // 'extracted_first' is pruned, only 'extracted_last' remains
+        assertThat(Expressions.names(dissect.extractedFields()), contains("extracted_last"));
+        var eval = as(dissect.child(), Eval.class);
+        assertThat(Expressions.names(eval.fields()), contains("full_name"));
+        as(eval.child(), EsRelation.class);
+    }
+
+    /**
+     * Expects
+     * <pre>{@code
+     * Project[[date{r}#10]]
+     * \_Grok[message{r}#4,Parser[pattern=%{TIMESTAMP_ISO8601:date} %{IP:ip} %{EMAILADDRESS:email} %{NUMBER:num:int}, grok=or
+     * g.elasticsearch.grok.Grok@2e6623a0],[date{r}#10]]
+     *   \_Limit[1000[INTEGER],false,false]
+     *     \_LocalRelation[[message{r}#4],Page{blocks=[BytesRefVectorBlock[vector=ConstantBytesRefVector[positions=1, value=[32 30 32 33 2
+     * d 30 31 2d 32 33 54 31 32 3a 31 35 3a 30 30 5a 20 31 39 32 2e 31 36 38 2e 31 2e 31 20 75 73 65 72 40 65 78 61 6d 70 6c 65 2e 63 6f
+     * 6d 20 34 32]]]]}]
+     * }</pre>
+     */
+    public void testPartiallyPruneGrokFields() {
+        var plan = plan("""
+            ROW message = "2023-01-23T12:15:00Z 192.168.1.1 user@example.com 42"
+            | GROK message "%{TIMESTAMP_ISO8601:date} %{IP:ip} %{EMAILADDRESS:email} %{NUMBER:num:int}"
+            | KEEP date
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(Expressions.names(project.projections()), contains("date"));
+        var grok = as(project.child(), Grok.class);
+        // 'ip', 'email' and 'num' are pruned, only 'date' remains
+        assertThat(Expressions.names(grok.extractedFields()), contains("date"));
+        var limit = as(grok.child(), Limit.class);
+        as(limit.child(), LocalRelation.class);
+    }
+
+    /**
+     * Expects
+     * <pre>{@code
+     * Project[[message{r}#53]]
+     * \_Limit[1000[INTEGER],false,false]
+     *   \_LocalRelation[[message{r}#53],Page{blocks=[BytesRefVectorBlock[vector=ConstantBytesRefVector[positions=1, value=...]]]}]
+     * }</pre>
+     */
+    public void testPruneAllGrokFields() {
+        var plan = plan("""
+            ROW message = "2023-01-23T12:15:00Z 192.168.1.1 user@example.com 42"
+            | GROK message "%{TIMESTAMP_ISO8601:date} %{IP:ip} %{EMAILADDRESS:email} %{NUMBER:num:int}"
+            | KEEP message
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(Expressions.names(project.projections()), contains("message"));
+        var limit = as(project.child(), Limit.class);
+        // Grok is completely removed since 'date', 'ip', 'email' and 'num' are not used
+        as(limit.child(), LocalRelation.class);
+    }
+
+    /**
+     * Expects
+     * <pre>{@code
+     * Limit[1000[INTEGER],false,false]
+     * \_Aggregate[[extracted_last{r}#11],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS count#14, extracted_last{r}#11]]
+     *   \_Grok[full_name{r}#6,Parser[pattern=%{WORD:extracted_first} %{WORD:extracted_last}, grok=org.elasticsearch.grok.Grok@
+     * 1f0eba94],[extracted_last{r}#11]]
+     *     \_Eval[[CONCAT(first_name{f}#16, [KEYWORD],last_name{f}#19) AS full_name#6]]
+     *       \_EsRelation[test][_meta_field{f}#21, emp_no{f}#15, first_name{f}#16, ..]
+     * }</pre>
+     */
+    public void testPartiallyPruneGrokFieldsInAgg() {
+        var plan = plan("""
+            FROM test
+            | EVAL full_name = CONCAT(first_name, " ", last_name)
+            | GROK full_name "%{WORD:extracted_first} %{WORD:extracted_last}"
+            | STATS count = COUNT(*) BY extracted_last
+            """);
+
+        var limit = as(plan, Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        assertThat(Expressions.names(agg.aggregates()), contains("count", "extracted_last"));
+        var grok = as(agg.child(), Grok.class);
+        // 'extracted_first' is pruned, only 'extracted_last' remains
+        assertThat(Expressions.names(grok.extractedFields()), contains("extracted_last"));
+        var eval = as(grok.child(), Eval.class);
+        assertThat(Expressions.names(eval.fields()), contains("full_name"));
+        as(eval.child(), EsRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[_meta_field{f}#300, emp_no{f}#294, first_name{f}#295, gender{f}#296, hire_date{f}#301, job{f}#302, job.raw{f}
+     * #303, languages{f}#297, last_name{f}#298, long_noidx{f}#304, salary{f}#299]]
+     * \_Limit[1000[INTEGER],false,false]
+     *   \_EsRelation[test][_meta_field{f}#300, emp_no{f}#294, first_name{f}#29..]
+     * }</pre>
+     */
+    public void testPruneDissectFieldsViaDrop() {
+        var plan = plan("""
+            FROM test
+            | EVAL full_name = CONCAT(first_name, " ", last_name)
+            | DISSECT full_name "%{extracted_first} %{extracted_last}"
+            | DROP extracted_first, extracted_last, full_name
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(Expressions.names(project.projections()).contains("extracted_first"), is(false));
+        assertThat(Expressions.names(project.projections()).contains("extracted_last"), is(false));
+        assertThat(Expressions.names(project.projections()).contains("full_name"), is(false));
+        var limit = as(project.child(), Limit.class);
+        as(limit.child(), EsRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[_meta_field{f}#265, emp_no{f}#259, first_name{f}#260, gender{f}#261, hire_date{f}#266, job{f}#267, job.raw{f}
+     * #268, languages{f}#262, last_name{f}#263, long_noidx{f}#269, salary{f}#264]]
+     * \_Limit[1000[INTEGER],false,false]
+     *   \_EsRelation[test][_meta_field{f}#265, emp_no{f}#259, first_name{f}#26..]
+     * }</pre>
+     */
+    public void testPruneGrokFieldsViaDrop() {
+        var plan = plan("""
+            FROM test
+            | EVAL full_name = CONCAT(first_name, " ", last_name)
+            | GROK full_name "%{WORD:extracted_first} %{WORD:extracted_last}"
+            | DROP extracted_first, extracted_last, full_name
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(Expressions.names(project.projections()).contains("extracted_first"), is(false));
+        assertThat(Expressions.names(project.projections()).contains("extracted_last"), is(false));
+        assertThat(Expressions.names(project.projections()).contains("full_name"), is(false));
+        var limit = as(project.child(), Limit.class);
+        as(limit.child(), EsRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[message{r}#181, date{r}#182]]
+     * \_Dissect[message{r}#181,Parser[pattern=%{date} - %{level} - %{ip}, appendSeparator=, parser=org.elasticsearch.dissect.Di
+     * ssectParser@6bf8b04c],[date{r}#182]]
+     *   \_Limit[1000[INTEGER],false,false]
+     *     \_LocalRelation[[message{r}#181],Page{blocks=[BytesRefVectorBlock[vector=ConstantBytesRefVector[positions=1, value=[32 30 32 33
+     *  2d 30 31 2d 32 33 54 31 32 3a 31 35 3a 30 30 5a 20 2d 20 65 72 72 6f 72 20 2d 20 31 39 32 2e 31 36 38 2e 31 2e 31]]]]}]
+     * }</pre>
+     */
+    public void testPartiallyPruneDissectFieldsViaDrop() {
+        var plan = plan("""
+            ROW message = "2023-01-23T12:15:00Z - error - 192.168.1.1"
+            | DISSECT message "%{date} - %{level} - %{ip}"
+            | DROP level, ip
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(2));
+        assertThat(Expressions.names(project.projections()), contains("message", "date"));
+        var dissect = as(project.child(), Dissect.class);
+        assertThat(dissect.extractedFields(), hasSize(1));
+        assertThat(dissect.extractedFields(), containsIgnoringIds(new ReferenceAttribute(EMPTY, "date", KEYWORD)));
+        var limit = as(dissect.child(), Limit.class);
+        as(limit.child(), LocalRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[message{r}#77, date{r}#83, level{r}#85, ip{r}#87]]
+     * \_Eval[[overwritten[KEYWORD] AS date#83, overwritten[KEYWORD] AS level#85, overwritten[KEYWORD] AS ip#87]]
+     *   \_Limit[1000[INTEGER],false,false]
+     *     \_LocalRelation[[message{r}#77],Page{blocks=[BytesRefVectorBlock[vector=ConstantBytesRefVector[positions=1, value=[32 30 32 33
+     * 2d 30 31 2d 32 33 54 31 32 3a 31 35 3a 30 30 5a 20 2d 20 65 72 72 6f 72 20 2d 20 31 39 32 2e 31 36 38 2e 31 2e 31]]]]}]
+     * }</pre>
+     */
+    public void testPruneDissectFieldsShadowedByEval() {
+        var plan = plan("""
+            ROW message = "2023-01-23T12:15:00Z - error - 192.168.1.1"
+            | DISSECT message "%{date} - %{level} - %{ip}"
+            | EVAL date = "overwritten", level = "overwritten", ip = "overwritten"
+            | KEEP message, date, level, ip
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(4));
+        assertThat(Expressions.names(project.projections()), contains("message", "date", "level", "ip"));
+        var eval = as(project.child(), Eval.class);
+        assertThat(eval.fields(), hasSize(3));
+        assertThat(Expressions.names(eval.fields()), contains("date", "level", "ip"));
+        var limit = as(eval.child(), Limit.class);
+        // Dissect is completely removed since all its fields are overwritten by EVAL
+        as(limit.child(), LocalRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[message{r}#227, date{r}#238]]
+     * \_Eval[[overwritten[KEYWORD] AS date#238]]
+     *   \_Limit[1000[INTEGER],false,false]
+     *     \_LocalRelation[[message{r}#227],Page{blocks=[BytesRefVectorBlock[vector=ConstantBytesRefVector[positions=1, value=[32 30 32 33
+     *  2d 30 31 2d 32 33 54 31 32 3a 31 35 3a 30 30 5a 20 31 39 32 2e 31 36 38 2e 31 2e 31 20 75 73 65 72 40 65 78 61 6d 70 6c 65 2e 63 6f
+     *  6d 20 34 32]]]]}]
+     * }</pre>
+     */
+    public void testPruneGrokFieldsShadowedByEval() {
+        var plan = plan("""
+            ROW message = "2023-01-23T12:15:00Z 192.168.1.1 user@example.com 42"
+            | GROK message "%{TIMESTAMP_ISO8601:date} %{IP:ip} %{EMAILADDRESS:email} %{NUMBER:num:int}"
+            | EVAL date = "overwritten", ip = "overwritten", email = "overwritten", num = 0
+            | KEEP message, date
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(2));
+        assertThat(Expressions.names(project.projections()), contains("message", "date"));
+        var eval = as(project.child(), Eval.class);
+        assertThat(eval.fields(), hasSize(1));
+        assertThat(Expressions.names(eval.fields()), contains("date"));
+        var limit = as(eval.child(), Limit.class);
+        // Grok is completely removed since all its fields are overwritten by EVAL
+        as(limit.child(), LocalRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[first_name{f}#145 AS extracted_first#141, extracted_last{r}#137]]
+     * \_Dissect[full_name{r}#135,Parser[pattern=%{extracted_first} %{extracted_last}, appendSeparator=, parser=org.elasticsearc
+     * h.dissect.DissectParser@2ed5e3b9],[extracted_last{r}#137]]
+     *   \_Eval[[CONCAT(first_name{f}#145, [KEYWORD],last_name{f}#148) AS full_name#135]]
+     *     \_Limit[1000[INTEGER],false,false]
+     *       \_EsRelation[test][_meta_field{f}#150, emp_no{f}#144, first_name{f}#14..]
+     * }</pre>
+     */
+    public void testPartiallyPruneDissectFieldShadowedByRename() {
+        var plan = plan("""
+            FROM test
+            | EVAL full_name = CONCAT(first_name, " ", last_name)
+            | DISSECT full_name "%{extracted_first} %{extracted_last}"
+            | RENAME first_name AS extracted_first
+            | KEEP extracted_first, extracted_last
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(2));
+        assertThat(Expressions.names(project.projections()), contains("extracted_first", "extracted_last"));
+        // Only extracted_last survives; extracted_first from dissect is pruned because RENAME overwrites it
+        var dissect = as(project.child(), Dissect.class);
+        assertThat(dissect.extractedFields(), hasSize(1));
+        assertThat(dissect.extractedFields(), containsIgnoringIds(new ReferenceAttribute(EMPTY, "extracted_last", KEYWORD)));
+        var eval = as(dissect.child(), Eval.class);
+        assertThat(Expressions.names(eval.fields()), contains("full_name"));
+        var limit = as(eval.child(), Limit.class);
+        as(limit.child(), EsRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[emp_no{f}#213, avg_salary{r}#208]]
+     * \_TopN[[Order[emp_no{f}#213,ASC,LAST]],5[INTEGER],false]
+     *   \_InlineJoin[LEFT,[extracted_last{r}#204],[extracted_last{r}#204]]
+     *     |_Dissect[full_name{r}#202,Parser[pattern=%{extracted_first} %{extracted_last}, appendSeparator=, parser=org.elasticsearc
+     * h.dissect.DissectParser@32b5cd5d],[extracted_last{r}#204]]
+     *     | \_Eval[[CONCAT(first_name{f}#214, [KEYWORD],last_name{f}#217) AS full_name#202]]
+     *     |   \_EsRelation[employees][_meta_field{f}#219, emp_no{f}#213, first_name{f}#21..]
+     *     \_Project[[avg_salary{r}#208, extracted_last{r}#204]]
+     *       \_Eval[[$$SUM$avg_salary$0{r$}#224 / $$COUNT$avg_salary$1{r$}#225 AS avg_salary#208]]
+     *         \_Aggregate[[extracted_last{r}#204],[SUM(salary{f}#218,true[BOOLEAN],PT0S[TIME_DURATION],compensated[KEYWORD]) AS $$SUM$avg
+     * _salary$0#224, COUNT(salary{f}#218,true[BOOLEAN],PT0S[TIME_DURATION]) AS $$COUNT$avg_salary$1#225, extracted_last{r}#204]]
+     *           \_StubRelation[[_meta_field{f}#219, emp_no{f}#213, first_name{f}#214, gender{f}#215, hire_date{f}#220, job{f}#221,
+     * job.raw{f}#222, languages{f}#216, last_name{f}#217, long_noidx{f}#223, salary{f}#218, full_name{r}#202, extracted_first{r}#203,
+     * extracted_last{r}#204]]
+     * }</pre>
+     */
+    public void testPruneDissectWithInlineStats() {
+        var query = """
+            FROM employees
+            | EVAL full_name = CONCAT(first_name, " ", last_name)
+            | DISSECT full_name "%{extracted_first} %{extracted_last}"
+            | INLINE STATS avg_salary = AVG(salary) BY extracted_last
+            | KEEP emp_no, avg_salary
+            | SORT emp_no
+            | LIMIT 5
+            """;
+        if (releaseBuildForInlineStats(query)) {
+            return;
+        }
+        var plan = optimizedPlan(query);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(2));
+        assertThat(Expressions.names(project.projections()), is(List.of("emp_no", "avg_salary")));
+        var topN = as(project.child(), TopN.class);
+        var inlineJoin = as(topN.child(), InlineJoin.class);
+        // Left side: dissect survives with only extracted_last (the group-by key); extracted_first is pruned
+        var dissect = as(inlineJoin.left(), Dissect.class);
+        assertThat(dissect.extractedFields(), hasSize(1));
+        assertThat(dissect.extractedFields(), containsIgnoringIds(new ReferenceAttribute(EMPTY, "extracted_last", KEYWORD)));
+        var eval = as(dissect.child(), Eval.class);
+        as(eval.child(), EsRelation.class);
+        // Right side: aggregation
+        var rightProject = as(inlineJoin.right(), Project.class);
+        assertThat(Expressions.names(rightProject.projections()), is(List.of("avg_salary", "extracted_last")));
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[emp_no{f}#63, emp_no{f}#63 AS avg_salary#59]]
+     * \_TopN[[Order[emp_no{f}#63,ASC,LAST]],5[INTEGER],false]
+     *   \_EsRelation[employees][_meta_field{f}#69, emp_no{f}#63, first_name{f}#64, ..]
+     * }</pre>
+     */
+    public void testPruneGrokWithInlineStatsPrunedEntirely() {
+        var query = """
+            FROM employees
+            | EVAL full_name = CONCAT(first_name, " ", last_name)
+            | GROK full_name "%{WORD:extracted_first} %{WORD:extracted_last}"
+            | INLINE STATS avg_salary = AVG(salary) BY extracted_last
+            | EVAL avg_salary = emp_no
+            | KEEP emp_no, avg_salary
+            | SORT emp_no
+            | LIMIT 5
+            """;
+        if (releaseBuildForInlineStats(query)) {
+            return;
+        }
+        var plan = optimizedPlan(query);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(2));
+        assertThat(Expressions.names(project.projections()), is(List.of("emp_no", "avg_salary")));
+        // Both inline stats and grok are fully pruned since avg_salary is overwritten with emp_no
+        var topN = as(project.child(), TopN.class);
+        as(topN.child(), EsRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[emp_no{f}#108, language_name{f}#120]]
+     * \_Limit[1000[INTEGER],true,false]
+     *   \_Join[LEFT,[languages{f}#111],[language_code{f}#119],null]
+     *     |_Limit[1000[INTEGER],false,false]
+     *     | \_EsRelation[test][_meta_field{f}#114, emp_no{f}#108, first_name{f}#10..]
+     *     \_EsRelation[languages_lookup][LOOKUP][language_code{f}#119, language_name{f}#120]
+     * }</pre>
+     */
+    public void testPruneDissectWithLookupJoin() {
+        var plan = plan("""
+            FROM test
+            | EVAL language_code = languages
+            | EVAL full_name = CONCAT(first_name, " ", last_name)
+            | DISSECT full_name "%{extracted_first} %{extracted_last}"
+            | LOOKUP JOIN languages_lookup ON language_code
+            | DROP extracted_first, extracted_last, full_name
+            | KEEP emp_no, language_name
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(2));
+        assertThat(Expressions.names(project.projections()), contains("emp_no", "language_name"));
+        var limit = as(project.child(), Limit.class);
+        var join = as(limit.child(), Join.class);
+        // Dissect is fully pruned since extracted_first and extracted_last are DROPped
+        var leftLimit = as(join.left(), Limit.class);
+        as(leftLimit.child(), EsRelation.class);
+        as(join.right(), EsRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[emp_no{f}#31, language_name{f}#43]]
+     * \_Limit[1000[INTEGER],true,false]
+     *   \_Join[LEFT,[languages{f}#34],[language_code{f}#42],null]
+     *     |_Limit[1000[INTEGER],false,false]
+     *     | \_EsRelation[test][_meta_field{f}#37, emp_no{f}#31, first_name{f}#32, ..]
+     *     \_EsRelation[languages_lookup][LOOKUP][language_code{f}#42, language_name{f}#43]
+     * }</pre>
+     */
+    public void testPruneGrokWithLookupJoin() {
+        var plan = plan("""
+            FROM test
+            | EVAL language_code = languages
+            | EVAL full_name = CONCAT(first_name, " ", last_name)
+            | GROK full_name "%{WORD:extracted_first} %{WORD:extracted_last}"
+            | LOOKUP JOIN languages_lookup ON language_code
+            | DROP extracted_first, extracted_last, full_name
+            | KEEP emp_no, language_name
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(2));
+        assertThat(Expressions.names(project.projections()), contains("emp_no", "language_name"));
+        var limit = as(project.child(), Limit.class);
+        var join = as(limit.child(), Join.class);
+        // Grok is fully pruned since extracted_first and extracted_last are DROPped
+        var leftLimit = as(join.left(), Limit.class);
+        as(leftLimit.child(), EsRelation.class);
+        as(join.right(), EsRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[message{r}#122]]
+     * \_Limit[1000[INTEGER],false,false]
+     *   \_LocalRelation[[message{r}#122],Page{blocks=[BytesRefVectorBlock[vector=ConstantBytesRefVector[positions=1, value=[32 30 32 33
+     *  2d 30 31 2d 32 33 20 65 72 72 6f 72 20 31 39 32 2e 31 36 38 2e 31 2e 31]]]]}]
+     * }</pre>
+     */
+    public void testPruneChainedDissectAndGrok() {
+        var plan = plan("""
+            ROW message = "2023-01-23 error 192.168.1.1"
+            | DISSECT message "%{date} %{rest}"
+            | GROK rest "%{WORD:level} %{IP:ip}"
+            | KEEP message
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(1));
+        assertThat(Expressions.names(project.projections()), contains("message"));
+        var limit = as(project.child(), Limit.class);
+        // Both dissect and grok are removed
+        as(limit.child(), LocalRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[level{r}#197]]
+     * \_Grok[rest{r}#191,Parser[pattern=%{WORD:level} %{IP:ip}, grok=org.elasticsearch.grok.Grok@79a38180],[level{r}#197]]
+     *   \_Dissect[message{r}#189,Parser[pattern=%{date} %{rest}, appendSeparator=, parser=org.elasticsearch.dissect.DissectParser
+     * @268b2ed7],[rest{r}#191]]
+     *     \_Limit[1000[INTEGER],false,false]
+     *       \_LocalRelation[[message{r}#189],Page{blocks=[BytesRefVectorBlock[vector=ConstantBytesRefVector[positions=1, value=[32 30 32 33
+     *  2d 30 31 2d 32 33 20 65 72 72 6f 72 20 31 39 32 2e 31 36 38 2e 31 2e 31]]]]}]
+     * }</pre>
+     */
+    public void testPartiallyPruneChainedDissectAndGrok() {
+        var plan = plan("""
+            ROW message = "2023-01-23 error 192.168.1.1"
+            | DISSECT message "%{date} %{rest}"
+            | GROK rest "%{WORD:level} %{IP:ip}"
+            | KEEP level
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(1));
+        assertThat(Expressions.names(project.projections()), contains("level"));
+        var grok = as(project.child(), Grok.class);
+        // Only 'level' survives in grok; 'ip' is pruned
+        assertThat(grok.extractedFields(), hasSize(1));
+        assertThat(grok.extractedFields(), containsIgnoringIds(new ReferenceAttribute(EMPTY, "level", KEYWORD)));
+        var dissect = as(grok.child(), Dissect.class);
+        // Only 'rest' survives in dissect (feeds the grok); 'date' is pruned
+        assertThat(dissect.extractedFields(), hasSize(1));
+        assertThat(dissect.extractedFields(), containsIgnoringIds(new ReferenceAttribute(EMPTY, "rest", KEYWORD)));
+        var limit = as(dissect.child(), Limit.class);
+        as(limit.child(), LocalRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Limit[1000[INTEGER],false,false]
+     * \_Aggregate[[extracted_first{r}#163],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS count#168, extracted_first{r}#
+     * 163]]
+     *   \_Eval[[constant[KEYWORD] AS extracted_first#163]]
+     *     \_EsRelation[test][_meta_field{f}#175, emp_no{f}#169, first_name{f}#17..]
+     * }</pre>
+     */
+    public void testPruneDissectFieldRedefinedBeforeStats() {
+        var plan = plan("""
+            FROM test
+            | EVAL full_name = CONCAT(first_name, " ", last_name)
+            | DISSECT full_name "%{extracted_first} %{extracted_last}"
+            | EVAL extracted_first = "constant", extracted_last = "constant"
+            | STATS count = COUNT(*) BY extracted_first
+            """);
+
+        var limit = as(plan, Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        assertThat(Expressions.names(agg.aggregates()), contains("count", "extracted_first"));
+        // Dissect is fully pruned since extracted_first/extracted_last are overwritten by EVAL
+        var eval = as(agg.child(), Eval.class);
+        assertThat(Expressions.names(eval.fields()), contains("extracted_first"));
+        // Dissect is fully pruned — next node is EsRelation, no Dissect in the tree
+        as(eval.child(), EsRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[message{r}#271, ip{r}#279]]
+     * \_Limit[1000[INTEGER],false,false]
+     *   \_Filter[ip{r}#279 == 192.168.1.1[KEYWORD]]
+     *     \_Grok[message{r}#271,Parser[pattern=%{TIMESTAMP_ISO8601:date} %{IP:ip} %{EMAILADDRESS:email} %{NUMBER:num:int}, grok=
+     * org.elasticsearch.grok.Grok@4249dc4e],[ip{r}#279]]
+     *       \_LocalRelation[[message{r}#271],Page{blocks=[BytesRefVectorBlock[vector=ConstantBytesRefVector[positions=1, value=[32 30 32 33
+     *  2d 30 31 2d 32 33 54 31 32 3a 31 35 3a 30 30 5a 20 31 39 32 2e 31 36 38 2e 31 2e 31 20 75 73 65 72 40 65 78 61 6d 70 6c 65 2e 63 6f
+     *  6d 20 34 32]]]]}]
+     * }</pre>
+     */
+    public void testNoPruneGrokFieldsUsedInFilter() {
+        var plan = plan("""
+            ROW message = "2023-01-23T12:15:00Z 192.168.1.1 user@example.com 42"
+            | GROK message "%{TIMESTAMP_ISO8601:date} %{IP:ip} %{EMAILADDRESS:email} %{NUMBER:num:int}"
+            | WHERE ip == "192.168.1.1"
+            | KEEP message, ip
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(2));
+        assertThat(Expressions.names(project.projections()), contains("message", "ip"));
+        var limit = as(project.child(), Limit.class);
+        var filter = as(limit.child(), Filter.class);
+        var grok = as(filter.child(), Grok.class);
+        // Only 'ip' survives because it's used in the WHERE clause; date, email, num are pruned
+        assertThat(grok.extractedFields(), hasSize(1));
+        assertThat(grok.extractedFields(), containsIgnoringIds(new ReferenceAttribute(EMPTY, "ip", KEYWORD)));
+        as(grok.child(), LocalRelation.class);
+    }
+
+    /**
+     * Expects
+     *
+     * <pre>{@code
+     * Project[[combined{r}#11]]
+     * \_Eval[[CONCAT(a{r}#5,-[KEYWORD],b{r}#6) AS combined#11]]
+     *   \_Dissect[message{r}#4,Parser[pattern=%{a} %{b}, appendSeparator=, parser=org.elasticsearch.dissect.DissectParser@63bbe42
+     * c],[a{r}#5, b{r}#6]]
+     *     \_Limit[1000[INTEGER],false,false]
+     *       \_LocalRelation[[message{r}#4],Page{blocks=[BytesRefVectorBlock[vector=ConstantBytesRefVector[positions=1, value=[68 65 6c 6c 6
+     * f 20 77 6f 72 6c 64]]]]}]
+     * }</pre>
+     */
+    public void testNoPruneDissectFieldsUsedInEvalExpression() {
+        var plan = plan("""
+            ROW message = "hello world"
+            | DISSECT message "%{a} %{b}"
+            | EVAL combined = CONCAT(a, "-", b)
+            | KEEP combined
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(project.projections(), hasSize(1));
+        assertThat(Expressions.names(project.projections()), contains("combined"));
+        var eval = as(project.child(), Eval.class);
+        var dissect = as(eval.child(), Dissect.class);
+        // Both a and b survive because they're referenced in the EVAL expression
+        assertThat(dissect.extractedFields(), hasSize(2));
+        assertThat(
+            dissect.extractedFields(),
+            containsIgnoringIds(new ReferenceAttribute(EMPTY, "a", KEYWORD), new ReferenceAttribute(EMPTY, "b", KEYWORD))
+        );
+        var limit = as(dissect.child(), Limit.class);
+        as(limit.child(), LocalRelation.class);
+    }
+
 }
