@@ -681,7 +681,14 @@ public class BatchDriverTests extends ESTestCase {
      */
     private ExchangeSetup setupExchange(DriverContext driverContext, ThreadPool threadPool) {
         ExchangeSourceHandler sourceHandler = new ExchangeSourceHandler(10, threadPool.executor(ThreadPool.Names.SEARCH));
-        ExchangeSinkHandler sinkHandler = new ExchangeSinkHandler(driverContext.blockFactory(), 10, System::currentTimeMillis);
+        ExchangeSinkHandler sinkHandler = new ExchangeSinkHandler(
+            driverContext.blockFactory(),
+            10,
+            System::currentTimeMillis,
+            randomDoubleBetween(0.1, 10.0, true),
+            randomDoubleBetween(0.1, 1.0, true),
+            1024L * 1024L
+        );
         sourceHandler.addRemoteSink(sinkHandler::fetchPageAsync, true, () -> {}, 1, ActionListener.noop());
 
         ExchangeSourceOperator sourceOperator = new ExchangeSourceOperator(sourceHandler.createExchangeSource());

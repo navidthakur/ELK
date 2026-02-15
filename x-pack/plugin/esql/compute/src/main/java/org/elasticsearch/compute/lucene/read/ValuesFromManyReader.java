@@ -76,6 +76,8 @@ class ValuesFromManyReader extends ValuesReader {
         private final List<CurrentWork> rowStride;
         private int currentShard = -1;
 
+        private long sourceReservation;
+
         Run(Block[] target) {
             this.target = target;
             finalBuilders = new Block.Builder[target.length];
@@ -152,11 +154,36 @@ class ValuesFromManyReader extends ValuesReader {
         }
 
         private void readRowStride(int doc) throws IOException {
-            storedFields.advanceTo(doc);
-            for (CurrentWork r : rowStride) {
-                assert r.columnAtATime == null;
-                r.rowStride.read(doc, storedFields, r.builder);
+            // Pre-reserve memory on the CB before loading _source (see ValuesFromSingleReader
+            // for detailed explanation of the sourceReservationFactor covering SourceFilter + UTF-16 String overhead).
+            // Uses operator.lastKnownSourceSize which persists across pages.
+            // NOTE: sourceReservation must only be set AFTER adjustBreaker succeeds.
+            // If adjustBreaker throws CircuitBreakingException, the bytes are NOT added to the
+            // breaker. Setting the field before would cause Run.close() to release bytes that
+            // were never reserved, making the breaker go negative.
+            long reservation = (long) (operator.lastKnownSourceSize * operator.sourceReservationFactor);
+            if (reservation > 0 && operator.lastKnownSourceSize > operator.jumboBytes) {
+                operator.driverContext.blockFactory().adjustBreaker(reservation);
+                sourceReservation = reservation;
             }
+            try {
+                storedFields.advanceTo(doc);
+                for (CurrentWork r : rowStride) {
+                    assert r.columnAtATime == null;
+                    r.rowStride.read(doc, storedFields, r.builder);
+                }
+            } finally {
+                if (sourceReservation > 0) {
+                    operator.driverContext.blockFactory().adjustBreaker(-sourceReservation);
+                    sourceReservation = 0;
+                }
+            }
+            long sourceBytes = storedFields.lastSourceBytesSize();
+            if (sourceBytes > operator.lastKnownSourceSize) {
+                operator.lastKnownSourceSize = sourceBytes;
+            }
+            // Release parsed source eagerly to allow GC of the large String objects
+            storedFields.releaseParsedSource();
         }
 
         private void readColumnAtATime(int segmentStart, int segmentEnd) throws IOException {
@@ -175,6 +202,11 @@ class ValuesFromManyReader extends ValuesReader {
 
         @Override
         public void close() {
+            // Release any source reservation still held (in case of early exit/exception)
+            if (sourceReservation > 0) {
+                operator.driverContext.blockFactory().adjustBreaker(-sourceReservation);
+                sourceReservation = 0;
+            }
             Releasables.closeExpectNoException(blockFactory, Releasables.wrap(finalBuilders), Releasables.wrap(current));
         }
 
