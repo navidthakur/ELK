@@ -137,6 +137,7 @@ import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.Rename;
+import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
@@ -175,6 +176,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -578,6 +580,28 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     public static class ResolveRefs extends ParameterizedAnalyzerRule<LogicalPlan, AnalyzerContext> {
+
+        /**
+         * Override skipResolved to always process Row nodes, even when they are already resolved.
+         * <p>
+         * When all Row fields are literals (e.g., {@code ROW a = 1, b = 2, a = 3}), the Row node
+         * is resolved immediately after parsing since all expressions are resolved literals.
+         * However, we still need the Analyzer to:
+         * <ul>
+         *   <li>Handle duplicate field names (remove earlier definitions when later ones shadow them)</li>
+         *   <li>Resolve field references in later fields that refer to earlier ones
+         *       (e.g., {@code ROW x = 4, z = x + 1})</li>
+         * </ul>
+         * <p>
+         * In contrast, when Row contains field references (e.g., {@code ROW x = 4, z = x + y}),
+         * the Row is unresolved due to UnresolvedAttributes, so it would be processed anyway.
+         * This override ensures consistent handling for both cases.
+         */
+        @Override
+        protected boolean skipResolved(LogicalPlan plan) {
+            return plan instanceof Row == false;
+        }
+
         @Override
         protected LogicalPlan rule(LogicalPlan plan, AnalyzerContext context) {
             if (plan.childrenResolved() == false) {
@@ -609,6 +633,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 case Fuse fuse -> resolveFuse(fuse, childrenOutput);
                 case Rerank r -> resolveRerank(r, childrenOutput, context);
                 case PromqlCommand promql -> resolvePromql(promql, childrenOutput);
+                case Row row -> resolveRow(row);
                 default -> plan.transformExpressionsOnly(UnresolvedAttribute.class, ua -> maybeResolveAttribute(ua, childrenOutput));
             };
 
@@ -1348,29 +1373,99 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return resolved;
         }
 
-        private LogicalPlan resolveEval(Eval eval, List<Attribute> childOutput) {
-            List<Attribute> allResolvedInputs = new ArrayList<>(childOutput);
+        private record ResolvedFields(List<Alias> fields, boolean changed) {}
+
+        /**
+         * Common logic for resolving fields with shadowing support.
+         * Resolves unresolved attributes and handles field name shadowing (last definition wins).
+         *
+         * @param fields the fields to resolve
+         * @param resolver function to resolve an UnresolvedAttribute
+         * @param onResolved callback invoked when a field is resolved, receives the resolved alias
+         * @param removeFromOutput whether to remove shadowed fields from the output list (true for Row, false for Eval)
+         * @return a pair of (newFields, changed) where changed indicates if any modifications occurred
+         */
+        private ResolvedFields resolveFieldsWithShadowing(
+            List<Alias> fields,
+            Function<UnresolvedAttribute, Expression> resolver,
+            Consumer<Alias> onResolved,
+            boolean removeFromOutput
+        ) {
             List<Alias> newFields = new ArrayList<>();
             boolean changed = false;
-            for (Alias field : eval.fields()) {
-                Alias result = (Alias) field.transformUp(UnresolvedAttribute.class, ua -> resolveAttribute(ua, allResolvedInputs));
 
+            for (Alias field : fields) {
+                Alias result = (Alias) field.transformUp(UnresolvedAttribute.class, resolver);
                 changed |= result != field;
+
+                if (removeFromOutput && result.resolved()) {
+                    // Handle field shadowing: remove any existing field with the same name from output
+                    boolean removed = newFields.removeIf(existing -> existing.name().equals(result.name()));
+                    changed |= removed;
+                }
+
                 newFields.add(result);
 
                 if (result.resolved()) {
-                    // for proper resolution, duplicate attribute names are problematic, only last occurrence matters
-                    Attribute existing = allResolvedInputs.stream()
-                        .filter(attr -> attr.name().equals(result.name()))
-                        .findFirst()
-                        .orElse(null);
-                    if (existing != null) {
-                        allResolvedInputs.remove(existing);
-                    }
-                    allResolvedInputs.add(result.toAttribute());
+                    onResolved.accept(result);
                 }
             }
-            return changed ? new Eval(eval.source(), eval.child(), newFields) : eval;
+
+            return new ResolvedFields(newFields, changed);
+        }
+
+        private LogicalPlan resolveEval(Eval eval, List<Attribute> childOutput) {
+            List<Attribute> allResolvedInputs = new ArrayList<>(childOutput);
+
+            ResolvedFields resolved = resolveFieldsWithShadowing(eval.fields(), ua -> resolveAttribute(ua, allResolvedInputs), result -> {
+                // for proper resolution, duplicate attribute names are problematic, only last occurrence matters
+                allResolvedInputs.removeIf(attr -> attr.name().equals(result.name()));
+                allResolvedInputs.add(result.toAttribute());
+            },
+                false  // Don't remove from output - Eval keeps all fields
+            );
+
+            return resolved.changed ? new Eval(eval.source(), eval.child(), resolved.fields) : eval;
+        }
+
+        /**
+         * Resolve Row fields, allowing later fields to reference earlier ones.
+         * Unlike resolveEval, Row fields are typically literals, so we directly substitute
+         * the literal expressions instead of creating attribute references.
+         * <p>
+         * For example:
+         * <pre>
+         * ROW x = 4, y = 2, z = x + y
+         * - x is resolved as literal 4
+         * - y is resolved as literal 2
+         * - z is resolved by substituting x with 4 and y with 2, resulting in 4 + 2
+         * </pre>
+         * <p>
+         * Field shadowing is supported:
+         * <pre>
+         * ROW x = 5, y = x * 2, x = y + 1
+         * - First x = 5 is defined
+         * - y = x * 2 resolves to y = 5 * 2 = 10
+         * - Second x = y + 1 resolves to x = 10 + 1 = 11
+         * - Final output: y = 10, x = 11 (first x is removed)
+         * </pre>
+         */
+        private LogicalPlan resolveRow(Row row) {
+            // Build a mapping from field names to their expressions for substitution
+            Map<String, Expression> fieldExpressions = new HashMap<>();
+
+            ResolvedFields resolved = resolveFieldsWithShadowing(
+                row.fields(),
+                ua -> fieldExpressions.getOrDefault(ua.name(), ua),
+                result -> {
+                    // Store the field's child expression for future substitutions
+                    // If there's a duplicate name, the later one overrides
+                    fieldExpressions.put(result.name(), result.child());
+                },
+                true  // Remove from output - Row removes shadowed fields
+            );
+
+            return resolved.changed ? new Row(row.source(), resolved.fields) : row;
         }
 
         /**
@@ -1657,7 +1752,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     private static class ResolveConfigurationAware extends ParameterizedAnalyzerRule<LogicalPlan, AnalyzerContext> {
 
         @Override
-        protected boolean skipResolved() {
+        protected boolean skipResolved(LogicalPlan plan) {
             return false;
         }
 
