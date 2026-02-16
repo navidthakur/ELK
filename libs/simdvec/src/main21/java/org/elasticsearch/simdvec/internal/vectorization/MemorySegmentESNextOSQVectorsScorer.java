@@ -33,7 +33,24 @@ public final class MemorySegmentESNextOSQVectorsScorer extends ESNextOSQVectorsS
 
     private final MemorySegmentScorer scorer;
 
-    public MemorySegmentESNextOSQVectorsScorer(
+    /** Creates a new scorer, or null if one cannot be created. */
+    public static MemorySegmentESNextOSQVectorsScorer create(
+        IndexInput in,
+        byte queryBits,
+        byte indexBits,
+        int dimensions,
+        int dataLength,
+        int bulkSize,
+        MemorySegment memorySegment
+    ) {
+        // TODO: add more queryButs and indexBit combinations later
+        if (memorySegment != null || (queryBits == 4 && indexBits == 1)) {
+            return new MemorySegmentESNextOSQVectorsScorer(in, queryBits, indexBits, dimensions, dataLength, bulkSize, memorySegment);
+        }
+        return null;
+    }
+
+    private MemorySegmentESNextOSQVectorsScorer(
         IndexInput in,
         byte queryBits,
         byte indexBits,
@@ -169,18 +186,41 @@ public final class MemorySegmentESNextOSQVectorsScorer extends ESNextOSQVectorsS
         static final VectorSpecies<Float> FLOAT_SPECIES_128 = FloatVector.SPECIES_128;
         static final VectorSpecies<Float> FLOAT_SPECIES_256 = FloatVector.SPECIES_256;
 
-        protected final MemorySegment memorySegment;
+        private final MemorySegment memorySegment;
         protected final IndexInput in;
         protected final int length;
         protected final int dimensions;
         protected final int bulkSize;
 
+        /**
+         * Creates a new MemorySegmentScorer.
+         *
+         * <p> The scorer prefers to score directly from the memory segment. If the
+         * memory segment is not available - null, then the scorer may copy the
+         * data into a temporary location prior to scoring.
+         *
+         * @param in the index input
+         * @param dimensions the vector dimensions
+         * @param dataLength the length in bytes, per data vector
+         * @param bulkSize the number of vectors per bulk
+         * @param segment the backing memory segment, or null if not available
+         */
         MemorySegmentScorer(IndexInput in, int dimensions, int dataLength, int bulkSize, MemorySegment segment) {
             this.in = in;
             this.length = dataLength;
             this.dimensions = dimensions;
             this.memorySegment = segment;
             this.bulkSize = bulkSize;
+        }
+
+        /**
+         * Returns the raw backing memory segment, or null if not available.
+         * Prefer {@code getMemorySegment()} where available, which handles
+         * ref-counting for eviction safety. Only use this method when the
+         * segment is known to be long-lived (e.g. whole-file mmap).
+         */
+        protected final MemorySegment rawMemorySegment() {
+            return memorySegment;
         }
 
         abstract long quantizeScore(byte[] q) throws IOException;
@@ -223,6 +263,7 @@ public final class MemorySegmentESNextOSQVectorsScorer extends ESNextOSQVectorsS
         ) throws IOException;
 
         protected float applyCorrectionsIndividually(
+            MemorySegment segment,
             float queryAdditionalCorrection,
             VectorSimilarityFunction similarityFunction,
             float centroidDp,
@@ -237,23 +278,23 @@ public final class MemorySegmentESNextOSQVectorsScorer extends ESNextOSQVectorsS
             float maxScore
         ) {
             for (int j = limit; j < bulkSize; j++) {
-                float ax = memorySegment.get(
+                float ax = segment.get(
                     ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN),
                     offset + (long) j * Float.BYTES
                 );
 
-                float lx = memorySegment.get(
+                float lx = segment.get(
                     ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN),
                     offset + 4L * bulkSize + (long) j * Float.BYTES
                 );
                 lx = (lx - ax) * indexBitScale;
 
-                int targetComponentSum = memorySegment.get(
+                int targetComponentSum = segment.get(
                     ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN),
                     offset + 8L * bulkSize + (long) j * Integer.BYTES
                 );
 
-                float additionalCorrection = memorySegment.get(
+                float additionalCorrection = segment.get(
                     ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN),
                     offset + 12L * bulkSize + (long) j * Float.BYTES
                 );
