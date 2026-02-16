@@ -13,10 +13,12 @@ import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.LegacyActionRequest;
 import org.elasticsearch.action.RemoteClusterActionType;
+import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.tasks.CancellableTask;
@@ -53,6 +55,7 @@ public class GetCheckpointAction extends ActionType<GetCheckpointAction.Response
         private final QueryBuilder query;
         private final String cluster;
         private final TimeValue timeout;
+        private ResolvedIndexExpressions resolvedIndexExpressions;
 
         public Request(StreamInput in) throws IOException {
             super(in);
@@ -143,6 +146,16 @@ public class GetCheckpointAction extends ActionType<GetCheckpointAction.Response
         }
 
         @Override
+        public void setResolvedIndexExpressions(ResolvedIndexExpressions expressions) {
+            this.resolvedIndexExpressions = expressions;
+        }
+
+        @Override
+        public ResolvedIndexExpressions getResolvedIndexExpressions() {
+            return resolvedIndexExpressions;
+        }
+
+        @Override
         public CancellableTask createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
             return new CancellableTask(id, type, action, format("get_checkpoint[%d]", indices.length), parentTaskId, headers);
         }
@@ -151,22 +164,42 @@ public class GetCheckpointAction extends ActionType<GetCheckpointAction.Response
     public static class Response extends ActionResponse {
 
         private final Map<String, long[]> checkpoints;
+        @Nullable
+        private final ResolvedIndexExpressions resolvedIndexExpressions;
 
         public Response(Map<String, long[]> checkpoints) {
+            this(checkpoints, null);
+        }
+
+        public Response(Map<String, long[]> checkpoints, @Nullable ResolvedIndexExpressions resolvedIndexExpressions) {
             this.checkpoints = checkpoints;
+            this.resolvedIndexExpressions = resolvedIndexExpressions;
         }
 
         public Response(StreamInput in) throws IOException {
             this.checkpoints = in.readOrderedMap(StreamInput::readString, StreamInput::readLongArray);
+            if (in.getTransportVersion().supports(ResolvedIndexExpressions.RESOLVED_INDEX_EXPRESSIONS)) {
+                this.resolvedIndexExpressions = in.readOptionalWriteable(ResolvedIndexExpressions::new);
+            } else {
+                this.resolvedIndexExpressions = null;
+            }
         }
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             out.writeMap(getCheckpoints(), StreamOutput::writeLongArray);
+            if (out.getTransportVersion().supports(ResolvedIndexExpressions.RESOLVED_INDEX_EXPRESSIONS)) {
+                out.writeOptionalWriteable(resolvedIndexExpressions);
+            }
         }
 
         public Map<String, long[]> getCheckpoints() {
             return Collections.unmodifiableMap(checkpoints);
+        }
+
+        @Nullable
+        public ResolvedIndexExpressions getResolvedIndexExpressions() {
+            return resolvedIndexExpressions;
         }
 
         @Override
