@@ -7,54 +7,62 @@
 
 package org.elasticsearch.xpack.inference.services.mixedbread;
 
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.ModelSecrets;
+import org.elasticsearch.inference.ServiceSettings;
 import org.elasticsearch.inference.TaskSettings;
 import org.elasticsearch.xpack.inference.external.action.ExecutableAction;
 import org.elasticsearch.xpack.inference.services.RateLimitGroupingModel;
 import org.elasticsearch.xpack.inference.services.mixedbread.action.MixedbreadActionVisitor;
-import org.elasticsearch.xpack.inference.services.mixedbread.rerank.MixedbreadRerankServiceSettings;
-import org.elasticsearch.xpack.inference.services.settings.ApiKeySecrets;
 import org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings;
-import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
-import java.net.URI;
 import java.util.Map;
 import java.util.Objects;
 
 /**
  * Abstract class representing a Mixedbread model for inference.
- * This class extends RateLimitGroupingModel and provides common functionality for Mixedbread models.
+ * This class extends {@link RateLimitGroupingModel} and provides common functionality for Mixedbread models.
  */
 public abstract class MixedbreadModel extends RateLimitGroupingModel {
-    private final URI uri;
 
-    public MixedbreadModel(ModelConfigurations configurations, ModelSecrets secrets, @Nullable ApiKeySecrets apiKeySecrets, URI uri) {
+    /**
+     * Constructs a {@link MixedbreadModel} with specified model configurations and secrets.
+     *
+     * @param configurations the model configurations
+     * @param secrets the secret settings for the model
+     */
+    public MixedbreadModel(ModelConfigurations configurations, ModelSecrets secrets) {
         super(configurations, secrets);
-        this.uri = uri;
     }
 
+    /**
+     * Constructs a {@link MixedbreadModel} by copying an existing model and applying new task settings.
+     *
+     * @param model the existing model to copy
+     * @param taskSettings the task-specific settings to be applied
+     */
     protected MixedbreadModel(MixedbreadModel model, TaskSettings taskSettings) {
         super(model, taskSettings);
-        uri = model.uri();
     }
 
+    /**
+     * Constructs a {@link MixedbreadModel} by copying an existing model and applying new service settings.
+     *
+     * @param model the existing model to copy
+     * @param serviceSettings the settings for the inference service
+     */
+    protected MixedbreadModel(MixedbreadModel model, ServiceSettings serviceSettings) {
+        super(model, serviceSettings);
+    }
+
+    /**
+     * Accepts a visitor to create an executable action for this Mixedbread model.
+     *
+     * @param creator the visitor that creates the executable action
+     * @param taskSettings the task-specific settings to be applied
+     * @return an {@link ExecutableAction} for this Mixedbread model
+     */
     public abstract ExecutableAction accept(MixedbreadActionVisitor creator, Map<String, Object> taskSettings);
-
-    public URI uri() {
-        return uri;
-    }
-
-    @Override
-    public RateLimitSettings rateLimitSettings() {
-        return getServiceSettings().rateLimitSettings();
-    }
-
-    @Override
-    public MixedbreadRerankServiceSettings getServiceSettings() {
-        return (MixedbreadRerankServiceSettings) super.getServiceSettings();
-    }
 
     @Override
     public DefaultSecretSettings getSecretSettings() {
@@ -62,6 +70,6 @@ public abstract class MixedbreadModel extends RateLimitGroupingModel {
     }
 
     public int rateLimitGroupingHash() {
-        return Objects.hash(getServiceSettings().modelId(), uri, getSecretSettings());
+        return Objects.hash(getServiceSettings().modelId(), getSecretSettings());
     }
 }

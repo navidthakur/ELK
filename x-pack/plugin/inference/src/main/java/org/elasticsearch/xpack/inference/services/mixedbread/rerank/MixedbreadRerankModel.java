@@ -13,19 +13,26 @@ import org.elasticsearch.inference.ModelSecrets;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.xpack.inference.external.action.ExecutableAction;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
-import org.elasticsearch.xpack.inference.services.ServiceUtils;
 import org.elasticsearch.xpack.inference.services.mixedbread.MixedbreadModel;
 import org.elasticsearch.xpack.inference.services.mixedbread.MixedbreadService;
-import org.elasticsearch.xpack.inference.services.mixedbread.MixedbreadUtils;
 import org.elasticsearch.xpack.inference.services.mixedbread.action.MixedbreadActionVisitor;
 import org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings;
+import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
 import java.util.Map;
-import java.util.Objects;
 
-import static org.elasticsearch.xpack.inference.external.request.RequestUtils.buildUri;
-
+/**
+ * Represents a Mixedbread rerank model for inference.
+ * This class extends the {@link MixedbreadModel} and provides specific configurations and settings for rerank tasks.
+ */
 public class MixedbreadRerankModel extends MixedbreadModel {
+    /**
+     * Creates a new {@link MixedbreadRerankModel} with updated task settings if they differ from the existing ones.
+     *
+     * @param model the existing Mixedbread rerank model
+     * @param taskSettings the task-specific settings to be applied
+     * @return a new {@link MixedbreadRerankModel} with updated task settings, or the original model if settings are unchanged
+     */
     public static MixedbreadRerankModel of(MixedbreadRerankModel model, Map<String, Object> taskSettings) {
         var requestTaskSettings = MixedbreadRerankTaskSettings.fromMap(taskSettings);
         if (requestTaskSettings.isEmpty() || requestTaskSettings.equals(model.getTaskSettings())) {
@@ -34,6 +41,15 @@ public class MixedbreadRerankModel extends MixedbreadModel {
         return new MixedbreadRerankModel(model, MixedbreadRerankTaskSettings.of(model.getTaskSettings(), requestTaskSettings));
     }
 
+    /**
+     * Constructor for creating an {@link MixedbreadRerankModel} with specified parameters.
+     *
+     * @param inferenceId the unique identifier for the inference entity
+     * @param serviceSettings the settings for the inference service, specific to reranking
+     * @param taskSettings the task-specific settings to be applied
+     * @param secrets the secret settings for the model, such as API keys or tokens
+     * @param context the context for parsing configuration settings
+     */
     public MixedbreadRerankModel(
         String inferenceId,
         Map<String, Object> serviceSettings,
@@ -45,30 +61,28 @@ public class MixedbreadRerankModel extends MixedbreadModel {
             inferenceId,
             MixedbreadRerankServiceSettings.fromMap(serviceSettings, context),
             MixedbreadRerankTaskSettings.fromMap(taskSettings),
-            DefaultSecretSettings.fromMap(secrets),
-            null
+            DefaultSecretSettings.fromMap(secrets)
         );
     }
 
-    // should only be used for testing
+    /**
+     * Constructor for creating an {@link MixedbreadRerankModel} with specified parameters.
+     * Should only be used for testing
+     *
+     * @param inferenceId the unique identifier for the inference entity
+     * @param serviceSettings the settings for the inference service, specific to reranking
+     * @param taskSettings the task-specific settings to be applied
+     * @param secretSettings the secret settings for the model, such as API keys or tokens
+     */
     MixedbreadRerankModel(
         String inferenceId,
         MixedbreadRerankServiceSettings serviceSettings,
         MixedbreadRerankTaskSettings taskSettings,
-        @Nullable DefaultSecretSettings secretSettings,
-        @Nullable String uri
+        @Nullable DefaultSecretSettings secretSettings
     ) {
         super(
             new ModelConfigurations(inferenceId, TaskType.RERANK, MixedbreadService.NAME, serviceSettings, taskSettings),
-            new ModelSecrets(secretSettings),
-            secretSettings,
-            Objects.requireNonNullElse(
-                ServiceUtils.createOptionalUri(uri),
-                buildUri(
-                    MixedbreadService.SERVICE_NAME,
-                    MixedbreadUtils.DEFAULT_URI_BUILDER.setPathSegments(MixedbreadUtils.VERSION_1, MixedbreadUtils.RERANK_PATH)::build
-                )
-            )
+            new ModelSecrets(secretSettings)
         );
     }
 
@@ -79,16 +93,27 @@ public class MixedbreadRerankModel extends MixedbreadModel {
      * @param modelSecrets the secret settings for the model
      */
     public MixedbreadRerankModel(ModelConfigurations modelConfigurations, ModelSecrets modelSecrets) {
-        super(modelConfigurations, modelSecrets, (DefaultSecretSettings) modelSecrets.getSecretSettings(), null);
+        super(modelConfigurations, modelSecrets);
     }
 
+    /**
+     * Constructor for creating a {@link MixedbreadRerankModel} with specified parameters.
+     *
+     * @param model the base {@link MixedbreadRerankModel} to copy properties from
+     * @param taskSettings the task-specific settings to be applied
+     */
     public MixedbreadRerankModel(MixedbreadRerankModel model, MixedbreadRerankTaskSettings taskSettings) {
         super(model, taskSettings);
     }
 
     @Override
+    public RateLimitSettings rateLimitSettings() {
+        return getServiceSettings().rateLimitSettings();
+    }
+
+    @Override
     public MixedbreadRerankServiceSettings getServiceSettings() {
-        return super.getServiceSettings();
+        return (MixedbreadRerankServiceSettings) super.getServiceSettings();
     }
 
     @Override
@@ -102,10 +127,11 @@ public class MixedbreadRerankModel extends MixedbreadModel {
     }
 
     /**
-     * Accepts a visitor to create an executable action. The returned action will not return documents in the response.
-     * @param visitor          Interface for creating {@link ExecutableAction} instances for Mixedbread models.
-     * @param taskSettings     Settings in the request to override the model's defaults
-     * @return the rerank action
+     * Accepts a visitor to create an executable action for this Mixedbread rerank model.
+     *
+     * @param visitor the visitor that creates the executable action
+     * @param taskSettings the task-specific settings to be applied
+     * @return an {@link ExecutableAction} representing the Mixedbread rerank model
      */
     @Override
     public ExecutableAction accept(MixedbreadActionVisitor visitor, Map<String, Object> taskSettings) {

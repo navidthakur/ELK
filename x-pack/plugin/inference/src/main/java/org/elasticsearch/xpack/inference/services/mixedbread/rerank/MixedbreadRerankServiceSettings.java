@@ -7,75 +7,81 @@
 
 package org.elasticsearch.xpack.inference.services.mixedbread.rerank;
 
-import org.elasticsearch.TransportVersion;
-import org.elasticsearch.common.ValidationException;
+import org.apache.http.client.utils.URIBuilder;
 import org.elasticsearch.common.io.stream.StreamInput;
-import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.inference.ModelConfigurations;
-import org.elasticsearch.inference.ServiceSettings;
-import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
-import org.elasticsearch.xpack.inference.services.mixedbread.MixedbreadService;
+import org.elasticsearch.xpack.inference.services.mixedbread.MixedbreadServiceSettings;
 import org.elasticsearch.xpack.inference.services.mixedbread.MixedbreadUtils;
-import org.elasticsearch.xpack.inference.services.settings.FilteredXContentObject;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.Map;
 import java.util.Objects;
 
-import static org.elasticsearch.xpack.inference.services.ServiceFields.MODEL_ID;
-import static org.elasticsearch.xpack.inference.services.ServiceUtils.extractRequiredString;
+import static org.elasticsearch.xpack.inference.services.ServiceUtils.createOptionalUri;
 
-public class MixedbreadRerankServiceSettings extends FilteredXContentObject implements ServiceSettings {
-
+/**
+ * Represents the settings for a Mixedbread rerank service.
+ * This class encapsulates the model ID, URI, and rate limit settings for the Mixedbread rerank service.
+ */
+public class MixedbreadRerankServiceSettings extends MixedbreadServiceSettings {
     public static final String NAME = "mixedbread_rerank_service_settings";
+    private static final URIBuilder DEFAULT_URI_BUILDER = new URIBuilder().setScheme("https")
+        .setHost(MixedbreadUtils.HOST)
+        .setPathSegments(MixedbreadUtils.VERSION_1, MixedbreadUtils.RERANK_PATH);
 
     /**
-     * Free subscription tier 100 req / min
-     * <a href="https://www.mixedbread.com/pricing">Rate Limiting</a>.
+     * Creates a new instance of {@link MixedbreadRerankServiceSettings} from a map of settings.
+     *
+     * @param map the map containing the service settings
+     * @param context the context for parsing configuration settings
+     * @return a new instance of {@link MixedbreadRerankServiceSettings}
      */
-    public static final RateLimitSettings DEFAULT_RATE_LIMIT_SETTINGS = new RateLimitSettings(100);
-
     public static MixedbreadRerankServiceSettings fromMap(Map<String, Object> map, ConfigurationParseContext context) {
-        ValidationException validationException = new ValidationException();
-
-        String modelId = extractRequiredString(map, MODEL_ID, ModelConfigurations.SERVICE_SETTINGS, validationException);
-        RateLimitSettings rateLimitSettings = RateLimitSettings.of(
+        return fromMap(
             map,
-            DEFAULT_RATE_LIMIT_SETTINGS,
-            validationException,
-            MixedbreadService.NAME,
-            context
+            context,
+            commonServiceSettings -> new MixedbreadRerankServiceSettings(
+                commonServiceSettings.model(),
+                commonServiceSettings.uri(),
+                commonServiceSettings.rateLimitSettings()
+            )
         );
-
-        validationException.throwIfValidationErrorsExist();
-
-        return new MixedbreadRerankServiceSettings(modelId, rateLimitSettings);
     }
 
-    private final String modelId;
+    /**
+     * Constructs a new instance of {@link MixedbreadRerankServiceSettings} with the specified model ID, URI, and rate limit settings.
+     *
+     * @param modelId the model identifier
+     * @param uri the URI of the service
+     * @param rateLimitSettings the rate limit settings for the service, if null the default will be used
+     */
+    public MixedbreadRerankServiceSettings(String modelId, @Nullable URI uri, @Nullable RateLimitSettings rateLimitSettings) {
+        super(modelId, uri, rateLimitSettings);
+    }
 
-    private final RateLimitSettings rateLimitSettings;
-
-    public MixedbreadRerankServiceSettings(String modelId, @Nullable RateLimitSettings rateLimitSettings) {
-        this.modelId = Objects.requireNonNull(modelId);
-        this.rateLimitSettings = Objects.requireNonNullElse(rateLimitSettings, DEFAULT_RATE_LIMIT_SETTINGS);
+    /**
+     * Constructs a new instance of {@link MixedbreadRerankServiceSettings} with the specified model identifier and URL.
+     * The rate limit settings will be set to the default value.
+     *
+     * @param modelId the model identifier
+     * @param url the URL of the service
+     * @param rateLimitSettings the rate limit settings for the service, can be null
+     */
+    public MixedbreadRerankServiceSettings(String modelId, @Nullable String url, @Nullable RateLimitSettings rateLimitSettings) {
+        this(modelId, createOptionalUri(url), rateLimitSettings);
     }
 
     public MixedbreadRerankServiceSettings(StreamInput in) throws IOException {
-        this.modelId = in.readString();
-        this.rateLimitSettings = new RateLimitSettings(in);
+        super(in);
     }
 
     @Override
-    public String modelId() {
-        return modelId;
-    }
-
-    public RateLimitSettings rateLimitSettings() {
-        return rateLimitSettings;
+    protected URI buildDefaultUri() throws URISyntaxException {
+        return DEFAULT_URI_BUILDER.build();
     }
 
     @Override
@@ -84,51 +90,17 @@ public class MixedbreadRerankServiceSettings extends FilteredXContentObject impl
     }
 
     @Override
-    public TransportVersion getMinimalSupportedVersion() {
-        assert false : "should never be called when supportsVersion is used";
-        return MixedbreadUtils.INFERENCE_MIXEDBREAD_ADDED;
-    }
-
-    @Override
-    public boolean supportsVersion(TransportVersion version) {
-        return MixedbreadUtils.supportsMixedbread(version);
-    }
-
-    @Override
-    protected XContentBuilder toXContentFragmentOfExposedFields(XContentBuilder builder, Params params) throws IOException {
-        builder.field(MODEL_ID, modelId);
-        rateLimitSettings.toXContent(builder, params);
-
-        return builder;
-    }
-
-    @Override
-    public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
-        builder.startObject();
-
-        toXContentFragmentOfExposedFields(builder, params);
-
-        builder.endObject();
-
-        return builder;
-    }
-
-    @Override
-    public void writeTo(StreamOutput out) throws IOException {
-        out.writeString(modelId);
-        rateLimitSettings.writeTo(out);
-    }
-
-    @Override
-    public boolean equals(Object object) {
-        if (this == object) return true;
-        if (object == null || getClass() != object.getClass()) return false;
-        MixedbreadRerankServiceSettings that = (MixedbreadRerankServiceSettings) object;
-        return Objects.equals(modelId, that.modelId()) && Objects.equals(rateLimitSettings, that.rateLimitSettings());
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        MixedbreadRerankServiceSettings that = (MixedbreadRerankServiceSettings) o;
+        return Objects.equals(modelId, that.modelId)
+            && Objects.equals(uri, that.uri)
+            && Objects.equals(rateLimitSettings, that.rateLimitSettings);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(modelId, rateLimitSettings);
+        return Objects.hash(modelId, uri, rateLimitSettings);
     }
 }

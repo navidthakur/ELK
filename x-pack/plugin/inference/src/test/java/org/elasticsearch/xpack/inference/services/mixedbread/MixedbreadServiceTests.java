@@ -18,6 +18,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.inference.ChunkingSettings;
 import org.elasticsearch.inference.InferenceService;
 import org.elasticsearch.inference.InferenceServiceConfiguration;
 import org.elasticsearch.inference.InferenceServiceResults;
@@ -26,6 +27,7 @@ import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.ModelSecrets;
 import org.elasticsearch.inference.RerankingInferenceService;
 import org.elasticsearch.inference.ServiceSettings;
+import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskSettings;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.test.http.MockResponse;
@@ -34,6 +36,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
+import org.elasticsearch.xpack.core.inference.chunking.ChunkingSettingsBuilder;
 import org.elasticsearch.xpack.inference.external.http.HttpClientManager;
 import org.elasticsearch.xpack.inference.external.http.sender.HttpRequestSender;
 import org.elasticsearch.xpack.inference.external.http.sender.HttpRequestSenderTests;
@@ -41,10 +44,15 @@ import org.elasticsearch.xpack.inference.logging.ThrottlerManager;
 import org.elasticsearch.xpack.inference.services.AbstractInferenceServiceTests;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
 import org.elasticsearch.xpack.inference.services.SenderService;
+import org.elasticsearch.xpack.inference.services.mixedbread.embeddings.MixedbreadEmbeddingsModel;
+import org.elasticsearch.xpack.inference.services.mixedbread.embeddings.MixedbreadEmbeddingsModelTests;
+import org.elasticsearch.xpack.inference.services.mixedbread.embeddings.MixedbreadEmbeddingsServiceSettings;
+import org.elasticsearch.xpack.inference.services.mixedbread.embeddings.MixedbreadEmbeddingsServiceSettingsTests;
+import org.elasticsearch.xpack.inference.services.mixedbread.embeddings.MixedbreadEmbeddingsTaskSettings;
+import org.elasticsearch.xpack.inference.services.mixedbread.embeddings.MixedbreadEmbeddingsTaskSettingsTests;
 import org.elasticsearch.xpack.inference.services.mixedbread.rerank.MixedbreadRerankModel;
 import org.elasticsearch.xpack.inference.services.mixedbread.rerank.MixedbreadRerankModelTests;
 import org.elasticsearch.xpack.inference.services.mixedbread.rerank.MixedbreadRerankServiceSettings;
-import org.elasticsearch.xpack.inference.services.mixedbread.rerank.MixedbreadRerankServiceSettingsTests;
 import org.elasticsearch.xpack.inference.services.mixedbread.rerank.MixedbreadRerankTaskSettings;
 import org.elasticsearch.xpack.inference.services.mixedbread.rerank.MixedbreadRerankTaskSettingsTests;
 import org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings;
@@ -64,7 +72,9 @@ import java.util.Objects;
 import static org.elasticsearch.common.xcontent.XContentHelper.toXContent;
 import static org.elasticsearch.inference.TaskType.COMPLETION;
 import static org.elasticsearch.inference.TaskType.RERANK;
+import static org.elasticsearch.inference.TaskType.TEXT_EMBEDDING;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertToXContentEquivalent;
+import static org.elasticsearch.xpack.core.inference.chunking.ChunkingSettingsTests.createRandomChunkingSettings;
 import static org.elasticsearch.xpack.inference.Utils.getPersistedConfigMap;
 import static org.elasticsearch.xpack.inference.Utils.getRequestConfigMap;
 import static org.elasticsearch.xpack.inference.Utils.inferenceUtilityExecutors;
@@ -80,23 +90,23 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.Mockito.mock;
 
 public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
     public static final String UNKNOWN_SETTINGS_EXCEPTION =
         "Configuration contains settings [{extra_key=value}] unknown to the [mixedbread] service";
-    public static final Boolean RETURN_DOCUMENTS_TRUE = true;
-    public static final Boolean RETURN_DOCUMENTS_FALSE = false;
-    public static final String DEFAULT_RERANK_URL = "https://api.mixedbread.com/v1/reranking";
 
     private static final String INFERENCE_ID_VALUE = "id";
-    private static final String MODEL_NAME_VALUE = "modelName";
-    private static final String API_KEY = "secret";
     private static final String QUERY_VALUE = "query";
     private static final Integer TOP_N = 3;
     private static final Integer REQUESTS_PER_MINUTE = 3;
     private static final Boolean STREAM = false;
     private static final List<String> INPUT = List.of("candidate1", "candidate2", "candidate3");
+
+    private static final int DIMENSIONS_VALUE = 1536;
+    private static final SimilarityMeasure SIMILARITY_MEASURE_VALUE = SimilarityMeasure.COSINE;
+    private static final int MAX_INPUT_TOKENS_VALUE = 512;
 
     private final MockWebServer webServer = new MockWebServer();
     private ThreadPool threadPool;
@@ -107,7 +117,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
     }
 
     public static TestConfiguration createTestConfiguration() {
-        return new TestConfiguration.Builder(new CommonConfig(RERANK, COMPLETION, EnumSet.of(RERANK)) {
+        return new TestConfiguration.Builder(new CommonConfig(TEXT_EMBEDDING, COMPLETION, EnumSet.of(TEXT_EMBEDDING, RERANK)) {
 
             @Override
             protected SenderService createService(ThreadPool threadPool, HttpClientManager clientManager) {
@@ -116,7 +126,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
 
             @Override
             protected Map<String, Object> createServiceSettingsMap(TaskType taskType) {
-                return MixedbreadRerankServiceSettingsTests.getServiceSettingsMap(MODEL_NAME_VALUE, null);
+                return MixedbreadServiceTests.createServiceSettingsMap(taskType);
             }
 
             @Override
@@ -131,6 +141,16 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
                             ConfigurationParseContext.PERSISTENT
                         ),
                         MixedbreadRerankTaskSettings.EMPTY_SETTINGS
+                    );
+                    case TEXT_EMBEDDING -> new ModelConfigurations(
+                        INFERENCE_ID_VALUE,
+                        taskType,
+                        MixedbreadService.NAME,
+                        MixedbreadEmbeddingsServiceSettings.fromMap(
+                            createServiceSettingsMap(taskType, ConfigurationParseContext.PERSISTENT),
+                            ConfigurationParseContext.PERSISTENT
+                        ),
+                        MixedbreadEmbeddingsTaskSettings.EMPTY_SETTINGS
                     );
                     // Completion is not supported, but in order to test unsupported task types it is included here
                     case COMPLETION -> new ModelConfigurations(
@@ -156,7 +176,9 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
 
             @Override
             protected Map<String, Object> createTaskSettingsMap(TaskType taskType) {
-                if (taskType.equals(RERANK)) {
+                if (taskType.equals(TEXT_EMBEDDING)) {
+                    return MixedbreadEmbeddingsTaskSettingsTests.getTaskSettingsMap(null, null);
+                } else if (taskType.equals(RERANK)) {
                     return MixedbreadRerankTaskSettingsTests.getTaskSettingsMap(null, null);
                 }
                 return createTaskSettingsMap();
@@ -184,16 +206,48 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
 
             @Override
             protected void assertRerankerWindowSize(RerankingInferenceService rerankingInferenceService) {
-                assertThat(rerankingInferenceService.rerankerWindowSize(MODEL_NAME_VALUE), Matchers.is(22000));
+                assertThat(rerankingInferenceService.rerankerWindowSize(TestUtils.MODEL_ID), Matchers.is(22000));
+            }
+        }).enableUpdateModelTests(new UpdateModelConfiguration() {
+            @Override
+            protected MixedbreadEmbeddingsModel createEmbeddingModel(SimilarityMeasure similarityMeasure) {
+                return MixedbreadEmbeddingsModelTests.createModel(
+                    TestUtils.CUSTOM_URL,
+                    TestUtils.API_KEY,
+                    TestUtils.MODEL_ID,
+                    MAX_INPUT_TOKENS_VALUE,
+                    TestUtils.DIMENSIONS,
+                    null,
+                    TestUtils.NORMALIZED_OVERRIDDEN_VALUE,
+                    similarityMeasure,
+                    null
+                );
             }
         }).build();
     }
 
     private static void assertModel(Model model, TaskType taskType, boolean modelIncludesSecrets) {
-        if (Objects.requireNonNull(taskType) == RERANK) {
-            assertRerankModel(model, modelIncludesSecrets);
-        } else {
-            fail("unexpected task type [" + taskType + "]");
+        switch (taskType) {
+            case TEXT_EMBEDDING -> assertTextEmbeddingModel(model, modelIncludesSecrets);
+            case RERANK -> assertRerankModel(model, modelIncludesSecrets);
+            default -> fail("unexpected task type [" + taskType + "]");
+        }
+    }
+
+    private static void assertTextEmbeddingModel(Model model, boolean modelIncludesSecrets) {
+        var customModel = assertCommonModelFields(model, modelIncludesSecrets);
+
+        assertThat(customModel.getTaskType(), Matchers.is(TaskType.TEXT_EMBEDDING));
+    }
+
+    @Override
+    public void testParseRequestConfig_CreatesACompletionModel() {}
+
+    private static void assertModel(Model model, TaskType taskType, boolean modelIncludesSecrets, ConfigurationParseContext parseContext) {
+        switch (taskType) {
+            case TEXT_EMBEDDING -> assertTextEmbeddingModel(model, modelIncludesSecrets, parseContext);
+            case RERANK -> assertRerankModel(model, modelIncludesSecrets);
+            default -> fail("unexpected task type [" + taskType + "]");
         }
     }
 
@@ -201,11 +255,27 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
         assertThat(model, instanceOf(MixedbreadModel.class));
 
         var mixedbreadModel = (MixedbreadModel) model;
-        assertThat(mixedbreadModel.getServiceSettings().modelId(), Matchers.is(MODEL_NAME_VALUE));
+        assertThat(mixedbreadModel.getServiceSettings().modelId(), Matchers.is(TestUtils.MODEL_ID));
         if (modelIncludesSecrets) {
-            assertThat(mixedbreadModel.getSecretSettings().apiKey(), Matchers.is(new SecureString(API_KEY.toCharArray())));
+            assertThat(mixedbreadModel.getSecretSettings().apiKey(), Matchers.is(new SecureString(TestUtils.API_KEY.toCharArray())));
         }
         return mixedbreadModel;
+    }
+
+    private static void assertTextEmbeddingModel(Model model, boolean modelIncludesSecrets, ConfigurationParseContext parseContext) {
+        var mixedbreadModel = assertCommonModelFields(model, modelIncludesSecrets);
+
+        assertThat(mixedbreadModel.getTaskType(), Matchers.is(TEXT_EMBEDDING));
+        assertThat(model, instanceOf(MixedbreadEmbeddingsModel.class));
+        var embeddingsModel = (MixedbreadEmbeddingsModel) model;
+        assertThat(embeddingsModel.getTaskSettings(), Matchers.is(MixedbreadEmbeddingsTaskSettings.EMPTY_SETTINGS));
+        if (parseContext.equals(ConfigurationParseContext.REQUEST)) {
+            assertThat(embeddingsModel.getServiceSettings().dimensions(), Matchers.is(DIMENSIONS_VALUE));
+        } else {
+            assertThat(embeddingsModel.getServiceSettings().dimensions(), Matchers.is(nullValue()));
+        }
+        assertThat(embeddingsModel.getServiceSettings().similarity(), Matchers.is(SIMILARITY_MEASURE_VALUE));
+        assertThat(embeddingsModel.getServiceSettings().maxInputTokens(), Matchers.is(MAX_INPUT_TOKENS_VALUE));
     }
 
     private static void assertRerankModel(Model model, boolean modelIncludesSecrets) {
@@ -219,12 +289,50 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
         return new MixedbreadService(senderFactory, createWithEmptySettings(threadPool), mockClusterServiceEmpty());
     }
 
+    private static Map<String, Object> createServiceSettingsMap(TaskType taskType) {
+        if (Objects.requireNonNull(taskType) == TEXT_EMBEDDING) {
+            return MixedbreadEmbeddingsServiceSettingsTests.getServiceSettingsMap(
+                TestUtils.MODEL_ID,
+                TestUtils.CUSTOM_URL,
+                SIMILARITY_MEASURE_VALUE.toString(),
+                DIMENSIONS_VALUE,
+                MAX_INPUT_TOKENS_VALUE,
+                null,
+                TestUtils.DIMENSIONS_SET_BY_USER_TRUE
+            );
+        }
+        return getServiceSettingsMap(TestUtils.MODEL_ID, TestUtils.CUSTOM_URL, null);
+    }
+
     private static Map<String, Object> createServiceSettingsMap(TaskType taskType, ConfigurationParseContext parseContext) {
-        return MixedbreadRerankServiceSettingsTests.getServiceSettingsMap(MODEL_NAME_VALUE, null);
+        if (Objects.requireNonNull(taskType) == TEXT_EMBEDDING) {
+            if (parseContext.equals(ConfigurationParseContext.REQUEST)) {
+                return MixedbreadEmbeddingsServiceSettingsTests.getServiceSettingsMap(
+                    TestUtils.MODEL_ID,
+                    TestUtils.CUSTOM_URL,
+                    SIMILARITY_MEASURE_VALUE.toString(),
+                    null,
+                    MAX_INPUT_TOKENS_VALUE,
+                    null,
+                    null
+                );
+            } else {
+                return MixedbreadEmbeddingsServiceSettingsTests.getServiceSettingsMap(
+                    TestUtils.MODEL_ID,
+                    TestUtils.CUSTOM_URL,
+                    SIMILARITY_MEASURE_VALUE.toString(),
+                    DIMENSIONS_VALUE,
+                    MAX_INPUT_TOKENS_VALUE,
+                    null,
+                    TestUtils.DIMENSIONS_SET_BY_USER_TRUE
+                );
+            }
+        }
+        return getServiceSettingsMap(TestUtils.MODEL_ID, TestUtils.CUSTOM_URL, null);
     }
 
     private static Map<String, Object> createSecretSettingsMap() {
-        return new HashMap<>(Map.of("api_key", API_KEY));
+        return new HashMap<>(Map.of("api_key", TestUtils.API_KEY));
     }
 
     public void testBuildModelFromConfigAndSecrets_UnsupportedTaskType() throws IOException {
@@ -284,7 +392,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
                 INFERENCE_ID_VALUE,
                 TaskType.RERANK,
                 getRequestConfigMap(
-                    getServiceSettingsMap(modelName, requestsPerMinute),
+                    getServiceSettingsMap(modelName, TestUtils.DEFAULT_RERANK_URL, requestsPerMinute),
                     getTaskSettingsMap(topN, returnDocuments),
                     getSecretSettingsMap(apiKey)
                 ),
@@ -314,7 +422,11 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             service.parseRequestConfig(
                 INFERENCE_ID_VALUE,
                 TaskType.RERANK,
-                getRequestConfigMap(getServiceSettingsMap(modelName), Map.of(), getSecretSettingsMap(apiKey)),
+                getRequestConfigMap(
+                    getServiceSettingsMap(modelName, TestUtils.DEFAULT_RERANK_URL, null),
+                    Map.of(),
+                    getSecretSettingsMap(apiKey)
+                ),
                 modelListener
             );
 
@@ -324,7 +436,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             assertRerankModelSettings(
                 modelListener.actionGet(),
                 modelName,
-                MixedbreadRerankServiceSettings.DEFAULT_RATE_LIMIT_SETTINGS,
+                MixedbreadServiceSettings.DEFAULT_RATE_LIMIT_SETTINGS,
                 apiKey,
                 MixedbreadRerankTaskSettings.EMPTY_SETTINGS
             );
@@ -341,7 +453,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             var apiKey = randomAlphanumericOfLength(8);
 
             var persistedConfig = getPersistedConfigMap(
-                getServiceSettingsMap(modelName, requestsPerMinute),
+                getServiceSettingsMap(modelName, TestUtils.DEFAULT_RERANK_URL, requestsPerMinute),
                 getTaskSettingsMap(topN, returnDocuments),
                 getSecretSettingsMap(apiKey)
             );
@@ -369,7 +481,11 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             var modelName = randomAlphanumericOfLength(8);
             var apiKey = randomAlphanumericOfLength(8);
 
-            var persistedConfig = getPersistedConfigMap(getServiceSettingsMap(modelName, null), Map.of(), getSecretSettingsMap(apiKey));
+            var persistedConfig = getPersistedConfigMap(
+                getServiceSettingsMap(modelName, TestUtils.DEFAULT_RERANK_URL, null),
+                Map.of(),
+                getSecretSettingsMap(apiKey)
+            );
 
             var model = service.parsePersistedConfigWithSecrets(
                 INFERENCE_ID_VALUE,
@@ -382,7 +498,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             assertRerankModelSettings(
                 model,
                 modelName,
-                MixedbreadRerankServiceSettings.DEFAULT_RATE_LIMIT_SETTINGS,
+                MixedbreadServiceSettings.DEFAULT_RATE_LIMIT_SETTINGS,
                 apiKey,
                 MixedbreadRerankTaskSettings.EMPTY_SETTINGS
             );
@@ -397,7 +513,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             var returnDocuments = randomBoolean();
 
             var persistedConfig = getPersistedConfigMap(
-                getServiceSettingsMap(modelName, requestsPerMinute),
+                getServiceSettingsMap(modelName, TestUtils.DEFAULT_RERANK_URL, requestsPerMinute),
                 getTaskSettingsMap(topN, returnDocuments),
                 null
             );
@@ -431,9 +547,9 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
                 INFERENCE_ID_VALUE,
                 TaskType.RERANK,
                 getRequestConfigMap(
-                    getServiceSettingsMap(null, REQUESTS_PER_MINUTE),
-                    getTaskSettingsMap(TOP_N, RETURN_DOCUMENTS_TRUE),
-                    getSecretSettingsMap(API_KEY)
+                    getServiceSettingsMap(null, TestUtils.DEFAULT_RERANK_URL, REQUESTS_PER_MINUTE),
+                    getTaskSettingsMap(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE),
+                    getSecretSettingsMap(TestUtils.API_KEY)
                 ),
                 modelListener
             );
@@ -442,12 +558,12 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
 
     public void testParseRequestConfig_ThrowsWhenAnExtraKeyExistsInRerankSecretSettingsMap() throws IOException {
         try (var service = createMixedbreadService()) {
-            var secretSettings = getSecretSettingsMap(API_KEY);
+            var secretSettings = getSecretSettingsMap(TestUtils.API_KEY);
             secretSettings.put("extra_key", "value");
 
             var config = getRequestConfigMap(
-                getServiceSettingsMap(MODEL_NAME_VALUE, REQUESTS_PER_MINUTE),
-                getTaskSettingsMap(TOP_N, RETURN_DOCUMENTS_TRUE),
+                getServiceSettingsMap(TestUtils.MODEL_ID, TestUtils.DEFAULT_RERANK_URL, REQUESTS_PER_MINUTE),
+                getTaskSettingsMap(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE),
                 secretSettings
             );
 
@@ -457,13 +573,13 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
 
     public void testParseRequestConfig_ThrowsWhenAnExtraKeyExistsInRerankServiceSettingsMap() throws IOException {
         try (var service = createMixedbreadService()) {
-            var serviceSettings = getServiceSettingsMap(MODEL_NAME_VALUE, REQUESTS_PER_MINUTE);
+            var serviceSettings = getServiceSettingsMap(TestUtils.MODEL_ID, TestUtils.DEFAULT_RERANK_URL, REQUESTS_PER_MINUTE);
             serviceSettings.put("extra_key", "value");
 
             var config = getRequestConfigMap(
                 serviceSettings,
-                getTaskSettingsMap(TOP_N, RETURN_DOCUMENTS_TRUE),
-                getSecretSettingsMap(API_KEY)
+                getTaskSettingsMap(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE),
+                getSecretSettingsMap(TestUtils.API_KEY)
             );
 
             assertThrowsExceptionWhenAnExtraKeyExists(service, config);
@@ -472,13 +588,13 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
 
     public void testParseRequestConfig_ThrowsWhenAnExtraKeyExistsInRerankTaskSettingsMap() throws IOException {
         try (var service = createMixedbreadService()) {
-            var taskSettings = getTaskSettingsMap(TOP_N, RETURN_DOCUMENTS_TRUE);
+            var taskSettings = getTaskSettingsMap(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE);
             taskSettings.put("extra_key", "value");
 
             var config = getRequestConfigMap(
-                getServiceSettingsMap(MODEL_NAME_VALUE, REQUESTS_PER_MINUTE),
+                getServiceSettingsMap(TestUtils.MODEL_ID, TestUtils.DEFAULT_RERANK_URL, REQUESTS_PER_MINUTE),
                 taskSettings,
-                getSecretSettingsMap(API_KEY)
+                getSecretSettingsMap(TestUtils.API_KEY)
             );
 
             assertThrowsExceptionWhenAnExtraKeyExists(service, config);
@@ -498,9 +614,9 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
     }
 
     public void testParsePersistedConfig_DoesNotThrowWhenAnExtraKeyExistsInSecretsSettings() throws IOException {
-        var serviceSettings = getServiceSettingsMap(MODEL_NAME_VALUE, REQUESTS_PER_MINUTE);
-        var taskSettings = getTaskSettingsMap(TOP_N, RETURN_DOCUMENTS_TRUE);
-        var secretSettings = getSecretSettingsMap(API_KEY);
+        var serviceSettings = getServiceSettingsMap(TestUtils.MODEL_ID, TestUtils.DEFAULT_RERANK_URL, REQUESTS_PER_MINUTE);
+        var taskSettings = getTaskSettingsMap(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE);
+        var secretSettings = getSecretSettingsMap(TestUtils.API_KEY);
 
         try (var service = createMixedbreadService()) {
             secretSettings.put("extra_key", "value");
@@ -512,15 +628,15 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             assertThat(model, CoreMatchers.instanceOf(MixedbreadRerankModel.class));
 
             var rerankModel = (MixedbreadRerankModel) model;
-            assertThat(rerankModel.getServiceSettings().modelId(), is(MODEL_NAME_VALUE));
-            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, RETURN_DOCUMENTS_TRUE)));
+            assertThat(rerankModel.getServiceSettings().modelId(), is(TestUtils.MODEL_ID));
+            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE)));
         }
     }
 
     public void testParsePersistedConfig_DoesNotThrowWhenAnExtraKeyExistsInServiceSettings() throws IOException {
-        var serviceSettings = getServiceSettingsMap(MODEL_NAME_VALUE, REQUESTS_PER_MINUTE);
-        var taskSettings = getTaskSettingsMap(TOP_N, RETURN_DOCUMENTS_TRUE);
-        var secretSettings = getSecretSettingsMap(API_KEY);
+        var serviceSettings = getServiceSettingsMap(TestUtils.MODEL_ID, TestUtils.DEFAULT_RERANK_URL, REQUESTS_PER_MINUTE);
+        var taskSettings = getTaskSettingsMap(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE);
+        var secretSettings = getSecretSettingsMap(TestUtils.API_KEY);
 
         try (var service = createMixedbreadService()) {
             serviceSettings.put("extra_key", "value");
@@ -532,15 +648,15 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             assertThat(model, CoreMatchers.instanceOf(MixedbreadRerankModel.class));
 
             var rerankModel = (MixedbreadRerankModel) model;
-            assertThat(rerankModel.getServiceSettings().modelId(), is(MODEL_NAME_VALUE));
-            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, RETURN_DOCUMENTS_TRUE)));
+            assertThat(rerankModel.getServiceSettings().modelId(), is(TestUtils.MODEL_ID));
+            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE)));
         }
     }
 
     public void testParsePersistedConfig_DoesNotThrowWhenAnExtraKeyExistsInTaskSettings() throws IOException {
-        var serviceSettings = getServiceSettingsMap(MODEL_NAME_VALUE, REQUESTS_PER_MINUTE);
-        var taskSettings = getTaskSettingsMap(TOP_N, RETURN_DOCUMENTS_TRUE);
-        var secretSettings = getSecretSettingsMap(API_KEY);
+        var serviceSettings = getServiceSettingsMap(TestUtils.MODEL_ID, TestUtils.DEFAULT_RERANK_URL, REQUESTS_PER_MINUTE);
+        var taskSettings = getTaskSettingsMap(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE);
+        var secretSettings = getSecretSettingsMap(TestUtils.API_KEY);
 
         try (var service = createMixedbreadService()) {
             taskSettings.put("extra_key", "value");
@@ -552,15 +668,15 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             assertThat(model, CoreMatchers.instanceOf(MixedbreadRerankModel.class));
 
             var rerankModel = (MixedbreadRerankModel) model;
-            assertThat(rerankModel.getServiceSettings().modelId(), is(MODEL_NAME_VALUE));
-            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, RETURN_DOCUMENTS_TRUE)));
+            assertThat(rerankModel.getServiceSettings().modelId(), is(TestUtils.MODEL_ID));
+            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE)));
         }
     }
 
     public void testParsePersistedConfigWithSecrets_DoesNotThrowWhenAnExtraKeyExistsInSecretsSettings() throws IOException {
-        var serviceSettings = getServiceSettingsMap(MODEL_NAME_VALUE, REQUESTS_PER_MINUTE);
-        var taskSettings = getTaskSettingsMap(TOP_N, RETURN_DOCUMENTS_TRUE);
-        var secretSettings = getSecretSettingsMap(API_KEY);
+        var serviceSettings = getServiceSettingsMap(TestUtils.MODEL_ID, TestUtils.DEFAULT_RERANK_URL, REQUESTS_PER_MINUTE);
+        var taskSettings = getTaskSettingsMap(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE);
+        var secretSettings = getSecretSettingsMap(TestUtils.API_KEY);
 
         try (var service = createMixedbreadService()) {
             secretSettings.put("extra_key", "value");
@@ -577,16 +693,16 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             assertThat(model, CoreMatchers.instanceOf(MixedbreadRerankModel.class));
 
             var rerankModel = (MixedbreadRerankModel) model;
-            assertThat(rerankModel.getServiceSettings().modelId(), is(MODEL_NAME_VALUE));
-            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, RETURN_DOCUMENTS_TRUE)));
-            assertThat(rerankModel.getSecretSettings().apiKey(), is(API_KEY));
+            assertThat(rerankModel.getServiceSettings().modelId(), is(TestUtils.MODEL_ID));
+            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE)));
+            assertThat(rerankModel.getSecretSettings().apiKey(), is(TestUtils.API_KEY));
         }
     }
 
     public void testParsePersistedConfigWithSecrets_DoesNotThrowWhenAnExtraKeyExistsInServiceSettings() throws IOException {
-        var serviceSettings = getServiceSettingsMap(MODEL_NAME_VALUE, REQUESTS_PER_MINUTE);
-        var taskSettings = getTaskSettingsMap(TOP_N, RETURN_DOCUMENTS_TRUE);
-        var secretSettings = getSecretSettingsMap(API_KEY);
+        var serviceSettings = getServiceSettingsMap(TestUtils.MODEL_ID, TestUtils.DEFAULT_RERANK_URL, REQUESTS_PER_MINUTE);
+        var taskSettings = getTaskSettingsMap(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE);
+        var secretSettings = getSecretSettingsMap(TestUtils.API_KEY);
 
         try (var service = createMixedbreadService()) {
             serviceSettings.put("extra_key", "value");
@@ -603,16 +719,16 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             assertThat(model, CoreMatchers.instanceOf(MixedbreadRerankModel.class));
 
             var rerankModel = (MixedbreadRerankModel) model;
-            assertThat(rerankModel.getServiceSettings().modelId(), is(MODEL_NAME_VALUE));
-            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, RETURN_DOCUMENTS_TRUE)));
-            assertThat(rerankModel.getSecretSettings().apiKey(), is(API_KEY));
+            assertThat(rerankModel.getServiceSettings().modelId(), is(TestUtils.MODEL_ID));
+            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE)));
+            assertThat(rerankModel.getSecretSettings().apiKey(), is(TestUtils.API_KEY));
         }
     }
 
     public void testParsePersistedConfigWithSecrets_DoesNotThrowWhenAnExtraKeyExistsInTaskSettings() throws IOException {
-        var serviceSettings = getServiceSettingsMap(MODEL_NAME_VALUE, REQUESTS_PER_MINUTE);
-        var taskSettings = getTaskSettingsMap(TOP_N, RETURN_DOCUMENTS_TRUE);
-        var secretSettings = getSecretSettingsMap(API_KEY);
+        var serviceSettings = getServiceSettingsMap(TestUtils.MODEL_ID, TestUtils.DEFAULT_RERANK_URL, REQUESTS_PER_MINUTE);
+        var taskSettings = getTaskSettingsMap(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE);
+        var secretSettings = getSecretSettingsMap(TestUtils.API_KEY);
 
         try (var service = createMixedbreadService()) {
             taskSettings.put("extra_key", "value");
@@ -629,13 +745,41 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             assertThat(model, CoreMatchers.instanceOf(MixedbreadRerankModel.class));
 
             var rerankModel = (MixedbreadRerankModel) model;
-            assertThat(rerankModel.getServiceSettings().modelId(), is(MODEL_NAME_VALUE));
-            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, RETURN_DOCUMENTS_TRUE)));
-            assertThat(rerankModel.getSecretSettings().apiKey(), is(API_KEY));
+            assertThat(rerankModel.getServiceSettings().modelId(), is(TestUtils.MODEL_ID));
+            assertThat(rerankModel.getTaskSettings(), is(new MixedbreadRerankTaskSettings(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE)));
+            assertThat(rerankModel.getSecretSettings().apiKey(), is(TestUtils.API_KEY));
         }
     }
 
     public void testInfer_Rerank_UnauthorisedResponse() throws IOException {
+        var model = MixedbreadRerankModelTests.createModel(
+            TestUtils.MODEL_ID,
+            TestUtils.API_KEY,
+            TOP_N,
+            TestUtils.RETURN_DOCUMENTS_FALSE,
+            getUrl(webServer)
+        );
+
+        assertUnauthorisedResponse(model);
+    }
+
+    public void testInfer_TextEmbedding_UnauthorisedResponse() throws IOException {
+        var model = MixedbreadEmbeddingsModelTests.createModel(
+            getUrl(webServer),
+            TestUtils.API_KEY,
+            TestUtils.MODEL_ID,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+        );
+
+        assertUnauthorisedResponse(model);
+    }
+
+    private void assertUnauthorisedResponse(MixedbreadModel model) throws IOException {
         var senderFactory = HttpRequestSenderTests.createSenderFactory(threadPool, clientManager);
 
         try (var service = new MixedbreadService(senderFactory, createWithEmptySettings(threadPool), mockClusterServiceEmpty())) {
@@ -647,16 +791,14 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
                 """;
             webServer.enqueue(new MockResponse().setResponseCode(401).setBody(responseJson));
 
-            var model = MixedbreadRerankModelTests.createModel(MODEL_NAME_VALUE, API_KEY, TOP_N, RETURN_DOCUMENTS_FALSE, getUrl(webServer));
-
             PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
             service.infer(
                 model,
                 QUERY_VALUE,
                 null,
                 null,
-                List.of("candidate1", "candidate2"),
-                STREAM,
+                List.of("abc"),
+                false,
                 new HashMap<>(),
                 null,
                 InferenceAction.Request.DEFAULT_TIMEOUT,
@@ -704,7 +846,13 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
 
         try (var service = new MixedbreadService(senderFactory, createWithEmptySettings(threadPool), mockClusterServiceEmpty())) {
             webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseJson));
-            var model = MixedbreadRerankModelTests.createModel(MODEL_NAME_VALUE, API_KEY, null, RETURN_DOCUMENTS_FALSE, getUrl(webServer));
+            var model = MixedbreadRerankModelTests.createModel(
+                TestUtils.MODEL_ID,
+                TestUtils.API_KEY,
+                null,
+                TestUtils.RETURN_DOCUMENTS_FALSE,
+                getUrl(webServer)
+            );
             PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
             service.infer(
                 model,
@@ -742,7 +890,18 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             var requestMap = entityAsMap(webServer.requests().getFirst().getBody());
             assertThat(
                 requestMap,
-                is(Map.of("query", QUERY_VALUE, "input", INPUT, "model", MODEL_NAME_VALUE, "return_input", RETURN_DOCUMENTS_FALSE))
+                is(
+                    Map.of(
+                        "query",
+                        QUERY_VALUE,
+                        "input",
+                        INPUT,
+                        "model",
+                        TestUtils.MODEL_ID,
+                        "return_input",
+                        TestUtils.RETURN_DOCUMENTS_FALSE
+                    )
+                )
             );
         }
     }
@@ -783,7 +942,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
 
         try (var service = new MixedbreadService(senderFactory, createWithEmptySettings(threadPool), mockClusterServiceEmpty())) {
             webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseJson));
-            var model = MixedbreadRerankModelTests.createModel(MODEL_NAME_VALUE, API_KEY, null, null, getUrl(webServer));
+            var model = MixedbreadRerankModelTests.createModel(TestUtils.MODEL_ID, TestUtils.API_KEY, null, null, getUrl(webServer));
             PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
             service.infer(
                 model,
@@ -818,7 +977,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
             assertThat(webServer.requests().getFirst().getHeader(HttpHeaders.AUTHORIZATION), equalTo("Bearer secret"));
 
             var requestMap = entityAsMap(webServer.requests().getFirst().getBody());
-            assertThat(requestMap, is(Map.of("query", QUERY_VALUE, "input", INPUT, "model", MODEL_NAME_VALUE)));
+            assertThat(requestMap, is(Map.of("query", QUERY_VALUE, "input", INPUT, "model", TestUtils.MODEL_ID)));
 
         }
     }
@@ -861,7 +1020,13 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
 
         try (var service = new MixedbreadService(senderFactory, createWithEmptySettings(threadPool), mockClusterServiceEmpty())) {
             webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseJson));
-            var model = MixedbreadRerankModelTests.createModel(MODEL_NAME_VALUE, API_KEY, TOP_N, RETURN_DOCUMENTS_TRUE, getUrl(webServer));
+            var model = MixedbreadRerankModelTests.createModel(
+                TestUtils.MODEL_ID,
+                TestUtils.API_KEY,
+                TOP_N,
+                TestUtils.RETURN_DOCUMENTS_TRUE,
+                getUrl(webServer)
+            );
             PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
             service.infer(
                 model,
@@ -905,9 +1070,9 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
                         "input",
                         List.of("candidate1", "candidate2", "candidate3", "candidate4"),
                         "model",
-                        MODEL_NAME_VALUE,
+                        TestUtils.MODEL_ID,
                         "return_input",
-                        RETURN_DOCUMENTS_TRUE,
+                        TestUtils.RETURN_DOCUMENTS_TRUE,
                         "top_k",
                         3
                     )
@@ -917,14 +1082,90 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
         }
     }
 
+    public void testParseRequestConfig_CreatesAnEmbeddingsModelWhenChunkingSettingsProvided() throws IOException {
+        var chunkingSettings = createRandomChunkingSettings();
+        try (var service = createMixedbreadService()) {
+            ActionListener<Model> modelVerificationActionListener = ActionListener.wrap(model -> {
+                assertThat(model, instanceOf(MixedbreadEmbeddingsModel.class));
+
+                var embeddingsModel = (MixedbreadEmbeddingsModel) model;
+                assertThat(embeddingsModel.getServiceSettings().uri().toString(), Matchers.is(TestUtils.CUSTOM_URL));
+                assertThat(embeddingsModel.getServiceSettings().modelId(), Matchers.is(TestUtils.MODEL_ID));
+                assertThat(embeddingsModel.getConfigurations().getChunkingSettings(), instanceOf(ChunkingSettings.class));
+                assertThat(embeddingsModel.getConfigurations().getChunkingSettings().asMap(), Matchers.is(chunkingSettings.asMap()));
+                assertThat(embeddingsModel.getSecretSettings().apiKey().toString(), Matchers.is(TestUtils.API_KEY));
+            }, e -> fail("parse request should not fail " + e.getMessage()));
+
+            service.parseRequestConfig(
+                INFERENCE_ID_VALUE,
+                TEXT_EMBEDDING,
+                getRequestConfigWithChunkedSettingsMap(
+                    createServiceSettingsMap(TEXT_EMBEDDING, ConfigurationParseContext.REQUEST),
+                    chunkingSettings.asMap(),
+                    getSecretSettingsMap(TestUtils.API_KEY)
+                ),
+                modelVerificationActionListener
+            );
+        }
+    }
+
+    public void testParseRequestConfig_CreatesAnEmbeddingsModelWhenChunkingSettingsNotProvided() throws IOException {
+        try (var service = createMixedbreadService()) {
+            ActionListener<Model> modelVerificationActionListener = ActionListener.wrap(model -> {
+                assertThat(model, instanceOf(MixedbreadEmbeddingsModel.class));
+
+                var embeddingsModel = (MixedbreadEmbeddingsModel) model;
+                assertThat(embeddingsModel.getServiceSettings().uri().toString(), Matchers.is(TestUtils.CUSTOM_URL));
+                assertThat(embeddingsModel.getServiceSettings().modelId(), Matchers.is(TestUtils.MODEL_ID));
+                assertThat(
+                    embeddingsModel.getConfigurations().getChunkingSettings(),
+                    Matchers.is(ChunkingSettingsBuilder.DEFAULT_SETTINGS)
+                );
+                assertThat(embeddingsModel.getSecretSettings().apiKey().toString(), Matchers.is(TestUtils.API_KEY));
+            }, e -> fail("parse request should not fail " + e.getMessage()));
+
+            service.parseRequestConfig(
+                INFERENCE_ID_VALUE,
+                TEXT_EMBEDDING,
+                getRequestConfigMap(
+                    createServiceSettingsMap(TEXT_EMBEDDING, ConfigurationParseContext.REQUEST),
+                    Map.of(),
+                    getSecretSettingsMap(TestUtils.API_KEY)
+                ),
+                modelVerificationActionListener
+            );
+        }
+    }
+
+    private Map<String, Object> getRequestConfigWithChunkedSettingsMap(
+        Map<String, Object> serviceSettings,
+        Map<String, Object> chunkingSettings,
+        Map<String, Object> secretSettings
+    ) {
+        var requestConfigMap = getRequestConfigMap(serviceSettings, Map.of(), secretSettings);
+
+        requestConfigMap.put(ModelConfigurations.CHUNKING_SETTINGS, chunkingSettings);
+
+        return requestConfigMap;
+    }
+
     public void testGetConfiguration() throws Exception {
         try (var service = createMixedbreadService()) {
             String content = XContentHelper.stripWhitespace("""
                 {
                         "service": "mixedbread",
                         "name": "Mixedbread",
-                        "task_types": ["rerank"],
+                        "task_types": ["text_embedding", "rerank"],
                         "configurations": {
+                            "dimensions": {
+                                "description":"The number of dimensions the resulting embeddings should have",
+                                "label": "Dimensions",
+                                "required": false,
+                                "sensitive": false,
+                                "updatable": false,
+                                "type": "int",
+                                "supported_task_types": ["text_embedding"]
+                            },
                             "api_key": {
                                 "description": "API Key for the provider you're connecting to.",
                                 "label": "API Key",
@@ -932,7 +1173,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
                                 "sensitive": true,
                                 "updatable": true,
                                 "type": "str",
-                                "supported_task_types": ["rerank"]
+                                "supported_task_types": ["text_embedding", "rerank"]
                             },
                             "model_id": {
                                 "description": "The model ID to use for Mixedbread requests.",
@@ -941,7 +1182,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
                                 "sensitive": false,
                                 "updatable": false,
                                 "type": "str",
-                                "supported_task_types": ["rerank"]
+                                "supported_task_types": ["text_embedding", "rerank"]
                             },
                             "rate_limit.requests_per_minute": {
                                 "description": "Minimize the number of rate limit errors.",
@@ -950,7 +1191,7 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
                                 "sensitive": false,
                                 "updatable": false,
                                 "type": "int",
-                                "supported_task_types": ["rerank"]
+                                "supported_task_types": ["text_embedding", "rerank"]
                             }
                         }
                     }
@@ -980,21 +1221,12 @@ public class MixedbreadServiceTests extends AbstractInferenceServiceTests {
         assertThat(model, instanceOf(MixedbreadRerankModel.class));
 
         var rerankModel = (MixedbreadRerankModel) model;
-        assertCommonModelSettings(rerankModel, DEFAULT_RERANK_URL, modelName, rateLimitSettings, apiKey);
+
+        assertThat(rerankModel.getServiceSettings().uri().toString(), is(TestUtils.DEFAULT_RERANK_URL));
+        assertThat(rerankModel.getServiceSettings().modelId(), is(modelName));
+        assertThat(rerankModel.rateLimitSettings(), is(rateLimitSettings));
 
         assertThat(rerankModel.getTaskSettings(), is(taskSettings));
-    }
-
-    private static <T extends MixedbreadModel> void assertCommonModelSettings(
-        T model,
-        String url,
-        String modelName,
-        RateLimitSettings rateLimitSettings,
-        String apiKey
-    ) {
-        assertThat(model.uri().toString(), is(url));
-        assertThat(model.getServiceSettings().modelId(), is(modelName));
-        assertThat(model.rateLimitSettings(), is(rateLimitSettings));
     }
 
     private MixedbreadService createMixedbreadService() {

@@ -7,14 +7,16 @@
 
 package org.elasticsearch.xpack.inference.services.mixedbread.rerank;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 import org.elasticsearch.xpack.inference.services.ServiceFields;
+import org.elasticsearch.xpack.inference.services.mixedbread.TestUtils;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettingsTests;
 
@@ -23,10 +25,10 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.MatchersUtils.equalToIgnoringWhitespaceInJsonString;
+import static org.elasticsearch.xpack.inference.services.ServiceUtils.createUri;
 import static org.elasticsearch.xpack.inference.services.settings.RateLimitSettings.REQUESTS_PER_MINUTE_FIELD;
 
-public class MixedbreadRerankServiceSettingsTests extends AbstractWireSerializingTestCase<MixedbreadRerankServiceSettings> {
-    private static final String MODEL = "model";
+public class MixedbreadRerankServiceSettingsTests extends AbstractBWCWireSerializationTestCase<MixedbreadRerankServiceSettings> {
     private static final RateLimitSettings RATE_LIMIT = new RateLimitSettings(2);
 
     public static MixedbreadRerankServiceSettings createRandom() {
@@ -34,14 +36,15 @@ public class MixedbreadRerankServiceSettingsTests extends AbstractWireSerializin
     }
 
     public static MixedbreadRerankServiceSettings createRandom(@Nullable RateLimitSettings rateLimitSettings) {
-        return new MixedbreadRerankServiceSettings(randomAlphaOfLength(10), rateLimitSettings);
+        return new MixedbreadRerankServiceSettings(randomAlphaOfLength(10), TestUtils.CUSTOM_URL, rateLimitSettings);
     }
 
     public void testToXContent_WritesAllValues() throws IOException {
-        var serviceSettings = new MixedbreadRerankServiceSettings(MODEL, RATE_LIMIT);
+        var serviceSettings = new MixedbreadRerankServiceSettings(TestUtils.MODEL_ID, TestUtils.CUSTOM_URL, RATE_LIMIT);
         assertThat(getXContentResult(serviceSettings), equalToIgnoringWhitespaceInJsonString("""
             {
-                "model_id":"model",
+                "model_id":"model_id_value",
+                "url":"https://custom.url.com/v1/task",
                 "rate_limit": {
                     "requests_per_minute": 2
                 }
@@ -50,10 +53,11 @@ public class MixedbreadRerankServiceSettingsTests extends AbstractWireSerializin
     }
 
     public void testToXContent_DoesNotWriteOptionalValues_DefaultRateLimit() throws IOException {
-        var serviceSettings = new MixedbreadRerankServiceSettings(MODEL, null);
+        var serviceSettings = new MixedbreadRerankServiceSettings(TestUtils.MODEL_ID, TestUtils.CUSTOM_URL, null);
         assertThat(getXContentResult(serviceSettings), equalToIgnoringWhitespaceInJsonString("""
             {
-                "model_id":"model",
+                "model_id":"model_id_value",
+                "url":"https://custom.url.com/v1/task",
                 "rate_limit": {
                     "requests_per_minute": 100
                 }
@@ -80,28 +84,36 @@ public class MixedbreadRerankServiceSettingsTests extends AbstractWireSerializin
     @Override
     protected MixedbreadRerankServiceSettings mutateInstance(MixedbreadRerankServiceSettings instance) throws IOException {
         var modelId = instance.modelId();
+        var uri = instance.uri();
         var rateLimitSettings = instance.rateLimitSettings();
-        switch (randomInt(1)) {
+
+        switch (between(0, 2)) {
             case 0 -> modelId = randomValueOtherThan(modelId, () -> randomAlphaOfLength(8));
-            case 1 -> rateLimitSettings = randomValueOtherThan(rateLimitSettings, RateLimitSettingsTests::createRandom);
+            case 1 -> uri = randomValueOtherThan(uri, () -> createUri(randomAlphaOfLength(15)));
+            case 2 -> rateLimitSettings = randomValueOtherThan(rateLimitSettings, RateLimitSettingsTests::createRandom);
             default -> throw new AssertionError("Illegal randomisation branch");
         }
-        return new MixedbreadRerankServiceSettings(modelId, rateLimitSettings);
+        return new MixedbreadRerankServiceSettings(modelId, uri, rateLimitSettings);
     }
 
-    public static Map<String, Object> getServiceSettingsMap(String model) {
-        return getServiceSettingsMap(model, null);
-    }
-
-    public static Map<String, Object> getServiceSettingsMap(String model, @Nullable Integer requestsPerMinute) {
+    public static Map<String, Object> getServiceSettingsMap(String model, @Nullable String url, @Nullable Integer requestsPerMinute) {
         var map = new HashMap<String, Object>();
 
         map.put(ServiceFields.MODEL_ID, model);
+
+        if (url != null) {
+            map.put(ServiceFields.URL, url);
+        }
 
         if (requestsPerMinute != null) {
             map.put(RateLimitSettings.FIELD_NAME, new HashMap<>(Map.of(REQUESTS_PER_MINUTE_FIELD, requestsPerMinute)));
         }
 
         return map;
+    }
+
+    @Override
+    protected MixedbreadRerankServiceSettings mutateInstanceForVersion(MixedbreadRerankServiceSettings instance, TransportVersion version) {
+        return instance;
     }
 }

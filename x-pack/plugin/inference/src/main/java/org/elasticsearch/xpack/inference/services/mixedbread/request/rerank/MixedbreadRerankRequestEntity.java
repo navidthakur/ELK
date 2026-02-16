@@ -17,8 +17,18 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
 
+/**
+ * Entity representing the request body for Mixedbread rerank requests.
+ *
+ * @param modelId the model identifier
+ * @param query the query string
+ * @param input the list of input documents to be reranked
+ * @param topN specifies the maximum number of top-ranked results to include in the response
+ * @param returnDocuments specifies whether the original input documents are included in the response
+ * @param taskSettings the task-specific settings to be applied
+ */
 public record MixedbreadRerankRequestEntity(
-    String model,
+    String modelId,
     String query,
     List<String> input,
     @Nullable Integer topN,
@@ -27,7 +37,7 @@ public record MixedbreadRerankRequestEntity(
 ) implements ToXContentObject {
 
     public MixedbreadRerankRequestEntity {
-        Objects.requireNonNull(model);
+        Objects.requireNonNull(modelId);
         Objects.requireNonNull(query);
         Objects.requireNonNull(input);
         Objects.requireNonNull(taskSettings);
@@ -37,7 +47,7 @@ public record MixedbreadRerankRequestEntity(
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject();
 
-        builder.field(MixedbreadUtils.MODEL_FIELD, model);
+        builder.field(MixedbreadUtils.MODEL_FIELD, modelId);
         builder.field(MixedbreadUtils.QUERY_FIELD, query);
         builder.field(MixedbreadUtils.INPUT_FIELD, input);
 

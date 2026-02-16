@@ -11,13 +11,12 @@ import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.xpack.inference.services.mixedbread.TestUtils;
 
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
-import static org.elasticsearch.xpack.inference.services.mixedbread.MixedbreadServiceTests.RETURN_DOCUMENTS_FALSE;
-import static org.elasticsearch.xpack.inference.services.mixedbread.MixedbreadServiceTests.RETURN_DOCUMENTS_TRUE;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.sameInstance;
@@ -36,7 +35,7 @@ public class MixedbreadRerankTaskSettingsTests extends AbstractWireSerializingTe
     public void testFromMap_WithValidValues_ReturnsSettings() {
         Map<String, Object> taskMap = Map.of(
             MixedbreadRerankTaskSettings.RETURN_DOCUMENTS,
-            RETURN_DOCUMENTS_TRUE,
+            TestUtils.RETURN_DOCUMENTS_TRUE,
             MixedbreadRerankTaskSettings.TOP_N,
             TOP_N
         );
@@ -65,7 +64,7 @@ public class MixedbreadRerankTaskSettingsTests extends AbstractWireSerializingTe
     public void testFromMap_WithInvalidTopNDocsOnly_ThrowsValidationException() {
         Map<String, Object> taskMap = Map.of(
             MixedbreadRerankTaskSettings.RETURN_DOCUMENTS,
-            RETURN_DOCUMENTS_TRUE,
+            TestUtils.RETURN_DOCUMENTS_TRUE,
             MixedbreadRerankTaskSettings.TOP_N,
             "invalid"
         );
@@ -74,21 +73,21 @@ public class MixedbreadRerankTaskSettingsTests extends AbstractWireSerializingTe
     }
 
     public void testUpdatedTaskSettings_WithEmptyMap_ReturnsSameSettings() {
-        var initialSettings = new MixedbreadRerankTaskSettings(TOP_N, RETURN_DOCUMENTS_TRUE);
+        var initialSettings = new MixedbreadRerankTaskSettings(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE);
         MixedbreadRerankTaskSettings updatedSettings = initialSettings.updatedTaskSettings(Map.of());
         assertThat(initialSettings, is(sameInstance(updatedSettings)));
     }
 
     public void testUpdatedTaskSettings_WithNewReturnDocuments_ReturnsUpdatedSettings() {
-        var initialSettings = new MixedbreadRerankTaskSettings(TOP_N, RETURN_DOCUMENTS_TRUE);
-        Map<String, Object> newSettings = Map.of(MixedbreadRerankTaskSettings.RETURN_DOCUMENTS, RETURN_DOCUMENTS_FALSE);
+        var initialSettings = new MixedbreadRerankTaskSettings(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE);
+        Map<String, Object> newSettings = Map.of(MixedbreadRerankTaskSettings.RETURN_DOCUMENTS, TestUtils.RETURN_DOCUMENTS_FALSE);
         MixedbreadRerankTaskSettings updatedSettings = initialSettings.updatedTaskSettings(newSettings);
         assertFalse(updatedSettings.getReturnDocuments());
         assertEquals(initialSettings.getTopN(), updatedSettings.getTopN());
     }
 
     public void testUpdatedTaskSettings_WithNewTopNDocsOnly_ReturnsUpdatedSettings() {
-        var initialSettings = new MixedbreadRerankTaskSettings(TOP_N, RETURN_DOCUMENTS_TRUE);
+        var initialSettings = new MixedbreadRerankTaskSettings(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE);
         Map<String, Object> newSettings = Map.of(MixedbreadRerankTaskSettings.TOP_N, TOP_N_UPDATE_VALUE);
         MixedbreadRerankTaskSettings updatedSettings = initialSettings.updatedTaskSettings(newSettings);
         assertEquals(TOP_N_UPDATE_VALUE, updatedSettings.getTopN().intValue());
@@ -96,10 +95,10 @@ public class MixedbreadRerankTaskSettingsTests extends AbstractWireSerializingTe
     }
 
     public void testUpdatedTaskSettings_WithMultipleNewValues_ReturnsUpdatedSettings() {
-        var initialSettings = new MixedbreadRerankTaskSettings(TOP_N, RETURN_DOCUMENTS_TRUE);
+        var initialSettings = new MixedbreadRerankTaskSettings(TOP_N, TestUtils.RETURN_DOCUMENTS_TRUE);
         Map<String, Object> newSettings = Map.of(
             MixedbreadRerankTaskSettings.RETURN_DOCUMENTS,
-            RETURN_DOCUMENTS_FALSE,
+            TestUtils.RETURN_DOCUMENTS_FALSE,
             MixedbreadRerankTaskSettings.TOP_N,
             TOP_N_UPDATE_VALUE
         );
@@ -129,7 +128,7 @@ public class MixedbreadRerankTaskSettingsTests extends AbstractWireSerializingTe
         return new MixedbreadRerankTaskSettings(topNDocsOnly, returnDocuments);
     }
 
-    public static Map<String, Object> getTaskSettingsMap(@Nullable Integer topN, Boolean returnDocuments) {
+    public static Map<String, Object> getTaskSettingsMap(@Nullable Integer topN, @Nullable Boolean returnDocuments) {
         var map = new HashMap<String, Object>();
 
         if (topN != null) {

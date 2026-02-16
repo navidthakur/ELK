@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.inference.services.mixedbread;
 
-import org.apache.http.client.utils.URIBuilder;
 import org.elasticsearch.TransportVersion;
 
 /**
@@ -16,22 +15,30 @@ import org.elasticsearch.TransportVersion;
 public final class MixedbreadUtils {
     public static final String HOST = "api.mixedbread.com";
     public static final String VERSION_1 = "v1";
+
+    public static final String EMBEDDINGS_PATH = "embeddings";
+
     public static final String RERANK_PATH = "reranking";
-    public static URIBuilder DEFAULT_URI_BUILDER = new URIBuilder().setScheme("https").setHost(MixedbreadUtils.HOST);
 
     // common service settings fields
     public static final String MODEL_FIELD = "model";
-
     public static final String INPUT_FIELD = "input";
 
-    // rerank task settings fields
+    // rerank fields
     public static final String QUERY_FIELD = "query";
-
     public static final String DOCUMENTS_FIELD = "documents";
-
-    // rerank task settings fields
     public static final String RETURN_DOCUMENTS_FIELD = "return_input";
     public static final String TOP_K_FIELD = "top_k";
+
+    // embeddings fields
+    public static final String DIMENSIONS_FIELD = "dimensions";
+    public static final String PROMPT_FIELD = "prompt";
+    public static final String NORMALIZED_FIELD = "normalized";
+
+    public static final String EMBEDDINGS_ERROR_PREFIX = "Mixedbread embeddings";
+    public static final String RERANK_ERROR_PREFIX = "Mixedbread rerank";
+    public static final String EMBEDDINGS_REQUEST_TYPE = "mixedbread text embedding";
+    public static final String RERANK_REQUEST_TYPE = "mixedbread rerank";
 
     /**
      * TransportVersion indicating when Mixedbread features were added.

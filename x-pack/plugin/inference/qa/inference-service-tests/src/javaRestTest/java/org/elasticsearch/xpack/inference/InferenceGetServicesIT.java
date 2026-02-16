@@ -124,7 +124,8 @@ public class InferenceGetServicesIT extends BaseMockEISAuthServerTest {
                     "openshift_ai",
                     "text_embedding_test_service",
                     "voyageai",
-                    "watsonxai"
+                    "watsonxai",
+                    "mixedbread"
                 ).toArray()
             )
         );

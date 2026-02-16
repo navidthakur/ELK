@@ -24,6 +24,11 @@ import java.util.Objects;
 
 import static org.elasticsearch.xpack.inference.external.request.RequestUtils.createAuthBearerHeader;
 
+/**
+ * Mixedbread Rerank Request
+ * This class is responsible for creating a request to the Mixedbread rerank endpoint.
+ * It constructs an HTTP POST request with the necessary headers and body content.
+ */
 public class MixedbreadRerankRequest implements Request {
     private final MixedbreadRerankModel model;
     private final String query;
@@ -31,6 +36,15 @@ public class MixedbreadRerankRequest implements Request {
     private final Boolean returnDocuments;
     private final Integer topN;
 
+    /**
+     * Constructor for creating a {@link MixedbreadRerankRequest} with specified parameters.
+     *
+     * @param query the query string to rerank against
+     * @param input the list of input documents to be reranked
+     * @param returnDocuments specifies whether the original input documents are included in the response
+     * @param topN specifies the maximum number of top-ranked results to include in the response
+     * @param model the Mixedbread rerank model configuration
+     */
     public MixedbreadRerankRequest(
         String query,
         List<String> input,
@@ -46,7 +60,7 @@ public class MixedbreadRerankRequest implements Request {
     }
 
     public HttpRequest createHttpRequest() {
-        HttpPost httpPost = new HttpPost(model.uri());
+        HttpPost httpPost = new HttpPost(getURI());
 
         ByteArrayEntity byteEntity = new ByteArrayEntity(
             Strings.toString(
@@ -70,7 +84,7 @@ public class MixedbreadRerankRequest implements Request {
 
     @Override
     public URI getURI() {
-        return model.uri();
+        return model.getServiceSettings().uri();
     }
 
     @Override
