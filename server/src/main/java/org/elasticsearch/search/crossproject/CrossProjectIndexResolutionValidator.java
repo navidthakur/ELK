@@ -243,6 +243,12 @@ public class CrossProjectIndexResolutionValidator {
         }
 
         if (localAuthorizationException == null && remoteAuthorizationExceptions == null) {
+            if (notFoundException == null && indicesOptions.allowNoIndices() == false) {
+                if (localResolvedExpressions.localIndicesIsEmpty()
+                    && remoteResolvedExpressions.values().stream().allMatch(ResolvedIndexExpressions::localIndicesIsEmpty)) {
+                    return new IndexNotFoundException(localResolvedExpressions.expressions().getFirst().original());
+                }
+            }
             return notFoundException;
         } else {
             var firstException = localAuthorizationException != null
