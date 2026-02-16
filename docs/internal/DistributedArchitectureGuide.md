@@ -267,22 +267,6 @@ to communicate with Elasticsearch.
 
 (A node can coordinate a search across several other nodes, when the node itself does not have the data, and then return a result to the caller. Explain this coordinating role)
 
-### Node Roles
-
-### Master Nodes
-
-### Master Elections
-
-(Quorum, terms, any eligibility limitations)
-
-### Cluster Formation / Membership
-
-(Explain joining, and how it happens every time a new master is elected)
-
-#### Discovery
-
-### Master Transport Actions
-
 ### Cluster State
 
 [ClusterState]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/ClusterState.java
@@ -295,7 +279,307 @@ The [Metadata] of a [ClusterState] is persisted on disk and comprises informatio
 
 Some concepts are applicable to both cluster and project scopes, e.g. [persistent tasks](#persistent-tasks). The state of a persistent task is therefore stored accordingly depending on the task's scope.
 
-#### Master Service
+### Node Roles
+
+### Master Elections
+
+[Coordinator]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/Coordinator.java
+
+[CoordinationState]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/CoordinationState.java
+
+[Join]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/Join.java
+
+[JoinRequest]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/JoinRequest.java
+
+[CoordinationMetadata]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/CoordinationMetadata.java
+
+[VotingConfiguration]: https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/CoordinationMetadata.java#L326
+
+The cluster maintains *at most* a single active master at all times. If no master is present, master-eligible nodes will
+attempt to become the master by starting an election. The cluster will not be able to commit any [ClusterState] changes
+until a new master is elected.
+
+To elect a master, Elasticsearch uses a consensus algorithm derived
+from [Paxos](https://lamport.azurewebsites.net/pubs/lamport-paxos.pdf). This algorithm is formally defined in a TLA+
+specification referenced from the [CoordinationState] class. The [Coordinator] class handles the core logic of the
+election, and manages how nodes transition between `CANDIDATE`, `LEADER`, and
+`FOLLOWER` [modes](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/Coordinator.java#L1794).
+
+The [CoordinationMetadata] instance stored in [ClusterState]::[Metadata], tracks the coordination-related state needed
+for subsequent master elections.
+
+#### Quorum
+
+A quorum is defined as a strict majority `(votedNodesCount * 2 > nodeIds.size())` of the nodes listed in
+a [VotingConfiguration]. [CoordinationMetadata] maintains two such configurations: `lastCommittedConfiguration` and
+`lastAcceptedConfiguration`. Recording both is necessary to guarantee safety
+during [voting configuration changes](https://www.elastic.co/docs/deploy-manage/distributed-architecture/discovery-cluster-formation/modules-discovery-voting#_voting_configuration_updates).
+
+#### Terms
+
+Every election takes place in a
+numbered [term](https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/CoordinationMetadata.java#L36).
+Terms are monotonically increasing `long` that act as logical clocks for the coordination layer, allowing the cluster to
+distinguish between master mandates coming from distinct elections. They are persisted (
+via [CoordinationState.PersistedState](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/CoordinationState.java#L42)).
+A term can have at most one master. A node will never vote in the same term twice.
+
+#### Election Flow
+
+The overall election flow looks like this:
+
+```
+    ┌───────────────────────────────────────────────┬──────────────────────────────────┐
+    │                     STEPS                     │       MAIN CODE COMPONENTS       │
+    ╞═══════════════════════════════════════════════╪══════════════════════════════════╡
+    │  1. Leader Failure Detected                   │  LeaderChecker                   │
+    │                                               │  Coordinator.onLeaderFailure()   │
+    │  Follower detects current master failure.     │                                  │
+    └───────────────────────────────────────────────┴──────────────────────────────────┘
+                                                    │
+                                                    ▼
+    ┌───────────────────────────────────────────────┬──────────────────────────────────┐
+    │  2. Node becomes `CANDIDATE`                  │  Coordinator.becomeCandidate()   │
+    │                                               │  Mode.CANDIDATE                  │
+    │  Follower transitions to `CANDIDATE` mode.    │  PeerFinder.activate(...)        │
+    │  Triggers the discovery process.              │                                  │
+    └───────────────────────────────────────────────┴──────────────────────────────────┘
+                                                    │
+                                                    ▼
+    ┌───────────────────────────────────────────────┬──────────────────────────────────┐
+    │  3. Peer Discovery                            │  PeerFinder.handleWakeUp()       │
+    │                                               │  ConfiguredHostsResolver         │
+    │  Candidate probes master-eligible nodes from  │  PeerFinder.startProbe(...)      │
+    │  lastAcceptedState & ConfiguredHostsResolver. │  PeersRequest                    │
+    │  Asks if there is a current master and what   │  PeersResponse                   │
+    │  other master-eligible nodes are in the       │                                  │
+    │  cluster.                                     │                                  │
+    └───────────────────────────────────────────────┴──────────────────────────────────┘
+                                                    │
+                                                    ▼
+    ┌───────────────────────────────────────────────┬──────────────────────────────────┐
+    │  4. Candidate schedules election              │  CoordinatorPeerFinder           │
+    │                                               │    .onFoundPeersUpdated()        │
+    │  No current master + enough master-           │  Coordinator                     │
+    │  eligible peers discovered to form a quorum?  │    .startElectionScheduler()     │
+    │  If yes, candidate schedules election (with   │  ElectionScheduler               │
+    │  randomized backoff to minimize conflicts     │    .scheduleNextElection()       │
+    │  with other potential candidates).            │                                  │
+    └───────────────────────────────────────────────┴──────────────────────────────────┘
+                                                    │
+                                                    ▼
+    ┌───────────────────────────────────────────────┬──────────────────────────────────┐
+    │  5. Pre-Vote Round                            │  NodeEligibility                 │
+    │                                               │  PreVoteCollector.start(...)     │
+    │  Election starts. Candidate double checks it  │  PreVoteResponse                 │
+    │  is healthy and eligible to be master.        │                                  │
+    │  Candidate sends pre-vote requests to         │                                  │
+    │  master-eligible peers.                       │                                  │
+    └───────────────────────────────────────────────┴──────────────────────────────────┘
+                                                    │
+                                                    ▼
+    ┌───────────────────────────────────────────────┬──────────────────────────────────┐
+    │  6. Pre-Vote Quorum Reached                   │  ElectionStrategy                │
+    │                                               │    .isElectionQuorum(...)        │
+    │  Enough pre-vote responses received?          │  Coordinator.startElection()     │
+    │  Proceed to the real election.                │                                  │
+    └───────────────────────────────────────────────┴──────────────────────────────────┘
+                                                    │
+                                                    ▼
+    ┌───────────────────────────────────────────────┬──────────────────────────────────┐
+    │  7. Candidate bumps term                      │  Coordinator                     │
+    │           & broadcasts StartJoinRequest       │    .getTermForNewElection()      │
+    │                                               │  Coordinator                     │
+    │  Computes new term: max(current, seen) + 1.   │    .broadcastStartJoinRequest(..)│
+    │  Sends StartJoinRequest with new term to all  │  StartJoinRequest                │
+    │  nodes discovered in previous step.           │                                  │
+    └───────────────────────────────────────────────┴──────────────────────────────────┘
+                                                    │
+                                                    ▼
+    ┌───────────────────────────────────────────────┬──────────────────────────────────┐
+    │  8. Other nodes start the Join process        │  CoordinationState               │
+    │                                               │    .handleStartJoin(...)         │
+    │  Master-eligible node acks the                │  CoordinationState               │
+    │  StartJoinRequest, persists the latest term,  │    .setCurrentTerm(...)          │
+    │  verifies it's healthy enough to cast a vote, │  JoinHelper                      │
+    │  and sends a JoinRequest to the candidate.    │    .sendJoinRequest(...)         │
+    └───────────────────────────────────────────────┴──────────────────────────────────┘
+                                                    │
+                                                    ▼
+    ┌───────────────────────────────────────────────┬──────────────────────────────────┐
+    │  9. Candidate becomes `LEADER`                │  Coordinator                     │
+    │                                               │    .processJoinRequest(...)      │
+    │  Enough JoinRequest received to satisfy       │  CoordinationState.handleJoin(..)│
+    │  quorum? Candidate becomes LEADER.            │  ElectionStrategy                │
+    │                                               │    .isElectionQuorum(...)        │
+    │                                               │  Coordinator.becomeLeader()      │
+    │                                               │  Mode.LEADER                     │
+    └───────────────────────────────────────────────┴──────────────────────────────────┘
+                                                    │
+                                                    ▼
+    ┌───────────────────────────────────────────────┬──────────────────────────────────┐
+    │  10. Leader completes election                │  CandidateJoinAccumulator        │
+    │                                               │    .close(...)                   │
+    │  Leader publishes state, cleans up discovery  │  JoinTask                        │
+    │  connections, starts heartbeating.            │  LeaderHeartbeatService          │
+    │                                               │    .start(...)                   │
+    └───────────────────────────────────────────────┴──────────────────────────────────┘
+```
+
+#### Failure Detection
+
+[LeaderChecker]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/LeaderChecker.java
+
+[FollowersChecker]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/FollowersChecker.java
+
+[FollowerChecker]:https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/FollowersChecker.java#L274
+
+The cluster uses two complementary checks to detect node failures:
+the [LeaderChecker] (run by followers) and the [FollowersChecker] (run by the leader).
+
+Each follower runs a [LeaderChecker]
+that [periodically sends](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/LeaderChecker.java#L233)
+a [LeaderCheckRequest](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/LeaderChecker.java#L399)
+to the current master (every 1 second by default).
+Upon receiving the request, the
+master [will verify](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/LeaderChecker.java#L174)
+that its local node is healthy, that it is still the elected master, and that the requesting
+node is part of the current cluster state. If all conditions are met, it will
+then [ack](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/LeaderChecker.java#L120)
+the request.
+
+If the check fails more times than the configured limit (3 by default), if the master reported itself as unhealthy or if
+the master disconnected, the follower will conclude that the
+master [has failed](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/LeaderChecker.java#L340).
+The follower will stop the periodic check and notify the [Coordinator],
+which will transition the node to `CANDIDATE` mode and start the election process.
+
+On the other end, the leader's [FollowersChecker] maintains a map of discovered node to [FollowerChecker]
+objects.
+
+Each [FollowerChecker] periodically (by default every 10s) sends
+a [FollowerCheckRequest](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/FollowersChecker.java#L437)
+containing the current term and the identity of the master node.
+When receiving this request, each follower will
+first [verify](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/FollowersChecker.java#L185)
+that its local node is healthy (and throw if not), and then check whether the request term matches its current term.
+If it does, then the follower
+will [ack](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/FollowersChecker.java#L199)
+the request right away. Otherwise, if the request term is higher than the node current term, the request
+is [handed off](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/Coordinator.java#L382)
+to the [Coordinator] so that the node can update its local state and become follower of the master in the new term.
+
+If the follower disconnects or the check fails too many times (3 by default), the master will conclude that the node has
+[failed](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/FollowersChecker.java#L365)
+and add it to
+its [set](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/FollowersChecker.java#L102)
+of `faultyNodes` and untrack its corresponding [FollowerChecker] object. The [Coordinator] will get notified and
+eventually remove the node from the set of discovered nodes in the [ClusterState] (which will cause its shards to be
+reallocated to other healthy nodes).
+
+#### Discovery
+
+[PeerFinder]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/discovery/PeerFinder.java
+
+[PeersRequest]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/discovery/PeersRequest.java
+
+[PeersResponse]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/PeersResponse.java
+
+[SeedHostsProvider]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/discovery/SeedHostsProvider.java
+
+[SeedHostsResolver]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/discovery/SeedHostsResolver.java
+
+[SettingsBasedSeedHostsProvider]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/discovery/SettingsBasedSeedHostsProvider.java
+
+[FileBasedSeedHostsProvider]: https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/discovery/FileBasedSeedHostsProvider.java
+
+[AwsEc2SeedHostsProvider]: https://github.com/elastic/elasticsearch/blob/main/plugins/discovery-ec2/src/main/java/org/elasticsearch/discovery/ec2/AwsEc2SeedHostsProvider.java
+
+[DiscoveryPlugin]: https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/plugins/DiscoveryPlugin.java
+
+Discovery is a fast "gossip-like" protocol by which a node in `CANDIDATE` mode locates master-eligible nodes in the
+cluster and/or the master itself.
+A node enters `CANDIDATE` mode either on startup or after detecting a master failure. The [PeerFinder] class contains
+the core logic for the discovery process.
+
+Discovery starts with both the nodes from
+the [last accepted cluster state](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/Coordinator.java#L963)
+and a set of resolved seed addresses, that are obtained from the different [SeedHostsProvider] implementations:
+
+- [SettingsBasedSeedHostsProvider]: reads addresses from the `discovery.seed_hosts` config. This config is read on
+  startup and non-refreshable.
+- [FileBasedSeedHostsProvider]: reads addresses from the runtime-refreshable `unicast_hosts.txt` file in the config
+  directory. Note that because it's dynamic, using this file is usually preferred to the `discovery.seed_hosts` config.
+- Additional seed providers registered by users via the [DiscoveryPlugin]. One example of such plugin is
+  the [AwsEc2SeedHostsProvider], which uses the AWS EC2 client to find the relevant instances that could host
+  elasticsearch nodes.
+
+[SeedHostsResolver] is in charge of converting the seed hosts strings to transport addresses using DNS resolution.
+
+When discovery
+is [active](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/discovery/PeerFinder.java#L94), [PeerFinder]
+will
+run [handleWakeUp](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/discovery/PeerFinder.java#L296)
+every 1s (by default). Each iteration will clean up disconnected peers, send a [PeersRequest] to known master-eligible
+nodes (from the last accepted state and the resolved seed addresses)
+and [schedule](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/discovery/PeerFinder.java#L319)
+the next `handleWakeUp` iteration
+
+When [receiving](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/discovery/PeerFinder.java#L534)
+a [PeersResponse], PeerFinder will reach out to all peers specified in the response, including a potential master. If
+the peer node reports itself as the master and its term is greater or equal to the local one, then the node will update
+its local term
+and [try to join](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/Coordinator.java#L1817)
+the master.
+
+Note that discovery connections are managed separately from the regular cluster transport connections:
+they are held by the [PeerFinder] and used only during discovery. Once a master is
+found or elected, all discovery connections
+are [released](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/discovery/PeerFinder.java#L166).
+
+#### Pre-Vote
+
+https://davecturner.github.io/2017/08/17/paxos-pre-voting.html
+(Explain why the pre-voting phase is essential to ensure liveness)
+
+#### Join
+
+(Description about the Join process, both during a master election and when a node joins a cluster with an existing
+master)
+
+#### Serverless Elections
+
+[AtomicRegisterPreVoteCollector]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/stateless/AtomicRegisterPreVoteCollector.java
+
+[StoreHeartbeatService]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/stateless/StoreHeartbeatService.java
+
+[HeartbeatStore]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/stateless/HeartbeatStore.java
+
+[Heartbeat]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/stateless/Heartbeat.java
+
+[SingleNodeReconfigurator]:https://github.com/elastic/elasticsearch/blob/main/server/src/main/java/org/elasticsearch/cluster/coordination/stateless/SingleNodeReconfigurator.java
+
+Stateful and Serverless ES share the same [Coordinator] core logic, but they differ in how they check leader liveness,
+and define quorum.
+
+In Serverless, the elected master
+periodically [writes](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/stateless/StoreHeartbeatService.java#L153)
+a [Heartbeat] (containing the current term and timestamp) to an external blob store, the [HeartbeatStore], via
+the [StoreHeartbeatService]. Other nodes check whether the leader is alive by reading the latest heartbeat from the
+store.
+
+In Serverless, the master uses a single node voting configuration with only itself (defined by
+the [SingleNodeReconfigurator]). Committing and publishing a new cluster state therefore only requires the master's own
+acknowledgment. Similarly, during elections, the pre-vote phase does not contact any peers. Instead,
+the [AtomicRegisterPreVoteCollector]
+solely [checks](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/stateless/AtomicRegisterPreVoteCollector.java#L35)
+the latest heartbeat from the blob store and starts the election if it's older the configured threshold (default 30
+seconds). To become master, the candidate node will atomically override the current term in the blob store via a CAS
+operation.
+
+(Flush out the serverless election a little more)
+
+### Master Service
 
 #### Cluster State Publication
 
@@ -309,7 +593,13 @@ Some concepts are applicable to both cluster and project scopes, e.g. [persisten
 
 (Sketch ephemeral vs persisted cluster state.)
 
-(what's the format for persisted metadata)
+(What's the format for persisted metadata)
+
+### New Cluster Formation
+
+(What happens when a cluster starts from scratch)
+
+### Master Transport Actions
 
 # Replication
 
